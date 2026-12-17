@@ -48,7 +48,9 @@ A Rust port of [Simple Voice Chat](https://github.com/henkelmax/simple-voice-cha
 **Voice in your own worlds (singleplayer and LAN):** add `voicechat.hmod` to your instance as well. When you open your world to LAN, friends who have Simple Voice Chat (this client mod or the Java one) get voice chat too. They don't need the server mod. Turn it off with `run_local_server=false` in `config/voicechat/voicechat-client.properties`.
 
 > [!NOTE]
-> In a LAN world the voice server listens on a random UDP port. If friends join but have no voice, allow the game through the Windows firewall on private networks.
+> In a LAN world the voice server listens on a random UDP port. Windows asks once per game build whether the game may use the network: allow it, or friends join but have no voice.
+>
+> Horizon's **Play with Friends** invite codes tunnel only the game connection, so friends who join that way get no voice (like e4mc in the Java mod). Plain LAN, or a VPN such as Tailscale or ZeroTier, carries voice.
 
 **Server owners:** build the server mod into a dedicated-server engine (see [Building the server](#building-the-server)) and open **UDP port 24454** (`port` in `config/voicechat/voicechat-server.properties`) on the firewall. The client mod is optional: players without it can still join the server.
 

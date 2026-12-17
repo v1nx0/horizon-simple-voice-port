@@ -292,7 +292,8 @@ impl Hooks for VoicechatMod {
             config.bind_address = "*".into();
             (0, String::new())
         };
-        let online = host.server_online_mode().unwrap_or(true);
+        // SVC warns about offline mode on dedicated servers only.
+        let online = !event.dedicated || host.server_online_mode().unwrap_or(true);
         match Voice::start(config, translations, port, &ip, online) {
             Ok(v) => *VOICE.lock().unwrap_or_else(|e| e.into_inner()) = Some(v),
             Err(e) => log::error!("Failed to start voice chat server: {e}"),
