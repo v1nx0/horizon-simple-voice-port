@@ -211,6 +211,7 @@ fn on_secret(host: &mut dyn ClientHost, data: &[u8]) {
         // An offline mic test would hold the microphone alongside the new connection.
         c.mic_test = None;
         c.server_has_voice = true;
+        c.joined_at.get_or_insert_with(std::time::Instant::now);
         c.own = Some(init.player_uuid);
         c.groups_enabled = init.groups_enabled;
         c.config(host);
@@ -376,7 +377,8 @@ impl Hooks for VoicechatClientMod {
             c.config(host);
             if !c.requested {
                 c.requested = true;
-                // SVC shows no icons in an unshared singleplayer world, where we have no voice server.
+                // In this window's own world the icons wait for the voice server's secret: the
+                // server mod runs there only when installed with run_local_server on.
                 let integrated = host.client_session().client_server().is_some_and(|s| s.integrated_local);
                 c.joined_at = (!integrated).then(std::time::Instant::now);
                 if c.config(host).mute_on_join {

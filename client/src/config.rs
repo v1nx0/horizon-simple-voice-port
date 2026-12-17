@@ -130,7 +130,7 @@ impl ClientConfig {
             e!("hud_icon_scale", "1.0", "How big the status icon is, 0.01 to 10.0"),
             e!("recording_destination", "", "Where recordings are saved; empty uses the default folder"),
             e!("recording_quality", "2", "Recording quality, 0 (best) to 9 (smallest files)"),
-            e!("run_local_server", "true", "Voice chat in singleplayer and LAN worlds (not available in this client yet)"),
+            e!("run_local_server", "true", "Voice chat in singleplayer and LAN worlds you host (needs the voicechat server mod installed too)"),
             e!("java_microphone_implementation", "false", "Kept for compatibility with the Java mod's file; this client always uses the system audio API"),
             e!("macos_check_microphone_permission", "true", "Kept for compatibility with the Java mod's file; macOS asks for the microphone itself"),
             e!("show_fake_players_disconnected", "false", "Show the disconnected icon above fake players (bots without a real client)"),

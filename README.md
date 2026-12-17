@@ -36,7 +36,7 @@ A Rust port of [Simple Voice Chat](https://github.com/henkelmax/simple-voice-cha
 
 | Mod | Side | What it does |
 | --- | --- | --- |
-| `voicechat.hmod` | server | The voice server. Players join with the normal Simple Voice Chat client mod (2.7.x, or 2.5.x / 2.6.x with `backwards_compatibility`) or with the client mod below, and the Horizon server relays their voice. |
+| `voicechat.hmod` | server | The voice server, on a dedicated server or inside your own game for singleplayer and LAN worlds. Players join with the normal Simple Voice Chat client mod (2.7.x, or 2.5.x / 2.6.x with `backwards_compatibility`) or with the client mod below, and the Horizon server relays their voice. |
 | `voicechat_client.hmod` | client | The voice client for Horizon players. Works with this server mod and with Java servers running Simple Voice Chat 2.7. |
 
 `e2e/` is a test-only crate that runs the client against the server code over real UDP.
@@ -44,6 +44,11 @@ A Rust port of [Simple Voice Chat](https://github.com/henkelmax/simple-voice-cha
 ## Install
 
 **Players:** add `voicechat_client.hmod` to your Horizon instance. The first time you join a server with voice chat, press **V** to run the setup.
+
+**Voice in your own worlds (singleplayer and LAN):** add `voicechat.hmod` to your instance as well. When you open your world to LAN, friends who have Simple Voice Chat (this client mod or the Java one) get voice chat too. They don't need the server mod. Turn it off with `run_local_server=false` in `config/voicechat/voicechat-client.properties`.
+
+> [!NOTE]
+> In a LAN world the voice server listens on a random UDP port. If friends join but have no voice, allow the game through the Windows firewall on private networks.
 
 **Server owners:** build the server mod into a dedicated-server engine (see [Building the server](#building-the-server)) and open **UDP port 24454** (`port` in `config/voicechat/voicechat-server.properties`) on the firewall. The client mod is optional: players without it can still join the server.
 
@@ -75,6 +80,7 @@ A Rust port of [Simple Voice Chat](https://github.com/henkelmax/simple-voice-cha
 - **Devices:** SVC's DeviceTracker. Once a second the audio thread reopens a device that disappeared, or follows the system default or the chosen device when it changes or comes back.
 - **Keys** (Options > Controls > Voice chat): push to talk and whisper (unbound, as in SVC), mute microphone (M), turn voice chat off or on (N). Mute and off are saved and sent to the server.
 - **HUD and head icons:** see [Icons and textures](#icons-and-textures).
+- **Singleplayer and LAN:** with the server mod installed in the same instance, the voice server runs inside your game, as SVC's does: on a free UDP port, listening on every address, unless `run_local_server` is off.
 - **First-run setup:** SVC's onboarding screens (introduction, skip, speaker, microphone, push to talk or voice activation, finish), shown by any voice chat key until done, with SVC's chat hint on joining. Ctrl+Alt+V starts it again.
 - **Config:** `config/voicechat/voicechat-client.properties`, with all of SVC's keys and defaults (including `mute_on_join`, `show_nametag_icons`, `show_hud_icons`, `show_fake_players_disconnected`). Comments are ours.
 - **Light on the CPU:** RNNoise costs about 81 µs per 20 ms frame and runs only for frames that can be heard. The device check takes about 6 ms once a second, on the audio thread.
@@ -157,7 +163,6 @@ With `backwards_compatibility=true` in `voicechat-server.properties` (off by def
 
 - **Java plugin API and its volume categories:** Horizon has no Java plugins, so the server never sends categories.
 - **Proxy support** (Velocity/BungeeCord sniffing).
-- **Integrated (singleplayer/LAN) servers:** voice runs on dedicated servers only.
 - **IPv6 clients:** the wildcard bind is IPv4 only.
 - **Quoted group names in `/voicechat join`:** Horizon has no quotable string argument, so a group name with spaces is joined by its UUID. SVC's own chat links already do this.
 
@@ -165,7 +170,6 @@ With `backwards_compatibility=true` in `voicechat-server.properties` (off by def
 
 - **Recording** (`recording_destination`, `recording_quality`): SVC writes MP3 through the LAME C library, and a Horizon mod can't add a native C library.
 - **Automatic gain control:** SVC's comes from the Speex C library. SVC hides the AGC button without Speex, and so do we; the mic boost slider is used instead.
-- **Voice in singleplayer and LAN worlds** (`run_local_server`): the voice server is a separate server-side mod.
 - **The Alt+V debug overlay.**
 - **Kept only so the file matches SVC's:** `java_microphone_implementation`, `use_natives`, `macos_check_microphone_permission`, `freecam_mode` (Horizon has no freecam mods).
 - **Name tag details:** the head icon sits at a standing player's height (the hook doesn't say when a player crouches), and isn't drawn again see-through behind walls.

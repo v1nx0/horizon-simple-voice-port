@@ -194,6 +194,12 @@ fn server_properties(host: &dyn ServerHost) -> (u16, String) {
     (port, props.get("server-ip").cloned().unwrap_or_default())
 }
 
+/// The client config's `run_local_server` (default on), read by a singleplayer or LAN host.
+fn run_local_server(dir: &std::path::Path) -> bool {
+    let text = std::fs::read_to_string(dir.join("voicechat-client.properties")).unwrap_or_default();
+    crate::props::parse_properties(&text).get("run_local_server").is_none_or(|v| v.trim() != "false")
+}
+
 // ---------------------------------------------------------------- plugin channels
 
 /// Tells the client our channels with `minecraft:register`, as Paper and Fabric servers do.
@@ -269,16 +275,23 @@ impl Hooks for VoicechatMod {
 
     fn server_started(&self, host: &mut dyn ServerHost, event: &mut ServerStartedEvent) {
         log::info!("Simple Voice Chat protocol, compatibility version {}", crate::proto::COMPATIBILITY_VERSION);
-        if !event.dedicated {
-            // shortcut: dedicated servers only, like SVC with no client-side mod installed.
-            log::info!("Voice chat runs on dedicated servers only; staying off");
-            flush_logs(host);
-            return;
-        }
         let dir = host.instance_dir().join("config").join(MOD_ID);
-        let config = ServerConfig::load(&dir.join("voicechat-server.properties"));
+        let mut config = ServerConfig::load(&dir.join("voicechat-server.properties"));
         let translations = Translations::load(&dir.join("translations.properties"));
-        let (port, ip) = server_properties(host);
+        let (port, ip) = if event.dedicated {
+            server_properties(host)
+        } else {
+            // Singleplayer or LAN host (SVC's ClientCrossSideManager): only with the client's
+            // run_local_server on, on a free port, listening on every address.
+            if !run_local_server(&dir) {
+                log::info!("run_local_server is off; no voice chat in this world");
+                flush_logs(host);
+                return;
+            }
+            config.port = 0;
+            config.bind_address = "*".into();
+            (0, String::new())
+        };
         let online = host.server_online_mode().unwrap_or(true);
         match Voice::start(config, translations, port, &ip, online) {
             Ok(v) => *VOICE.lock().unwrap_or_else(|e| e.into_inner()) = Some(v),
