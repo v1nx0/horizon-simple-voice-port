@@ -4,7 +4,7 @@
 
 **Proximity voice chat for Horizon (Minecraft 26.3 in Rust), written from scratch in Rust and compatible with Simple Voice Chat 2.7.**
 
-<img src="docs/icons/panels/voice_chat.png" alt="The voice chat menu panel" width="390">
+<img src="docs/banner.png" alt="Voice chat status icons: talking, whispering, speaker, group, muted, off, forced muted, disconnected" width="600">
 
 ![Protocol](https://img.shields.io/badge/SVC%20protocol-21-5865f2)
 ![Server](https://img.shields.io/badge/server-Linux-2ea44f)
