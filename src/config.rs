@@ -78,8 +78,8 @@ impl ServerConfig {
             e!("allow_pings", true, "Answer ping packets from outside tools that check the voice port"),
             e!("use_natives", true, "Kept for compatibility with the original config; this port loads no native libraries"),
             e!("threaded_server_support", false, "Kept for compatibility with the original config; Horizon runs the voice server on its own threads either way"),
-            e!("backwards_compatibility", false, "Let 2.5.x and 2.6.x clients connect",
-                "Not supported here: those clients have known exploits, so this port refuses them anyway"),
+            e!("backwards_compatibility", false, "Let 2.5.x and 2.6.x clients connect (experimental)",
+                "Less secure: old clients send their player id instead of a connection id and skip the address check"),
         ];
         let v = load(path, &[format!("Voice chat server settings (Simple Voice Chat {MOD_VERSION} compatible)")], &entries);
         let tcp = int(&v, "tcp_rate_limit", 16, -1, 1024);
