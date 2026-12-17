@@ -1,0 +1,19 @@
+[package]
+name = "voicechat-e2e"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Test-only: the client mod against the real server code over UDP. The launcher refuses paths
+# outside a mod, so neither mod depends on the other; this crate joins them.
+[dependencies]
+mod-voicechat-client = { path = "../client" }
+aes-gcm = "0.10"
+# Already in the build through aes-gcm; used directly for protocol 18's AES-CBC.
+aes = "0.8"
+nnnoiseless = { version = "0.5", default-features = false }
+getrandom = "0.2"
+hmac = "0.12"
+sha2 = "0.10"
+log = "0.4"
+uuid = "1"

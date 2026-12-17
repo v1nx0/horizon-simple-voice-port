@@ -1,0 +1,15 @@
+id = "voicechat"
+name = "Voice Chat (server, Simple Voice Chat compatible)"
+version = "0.1.0"
+description = "Proximity voice chat server for Horizon. Speaks the Simple Voice Chat 2.7 protocol (compatibility version 21), so players can use the Simple Voice Chat client mod."
+authors = []
+api = "0.2"
+# Server only: clients need no Horizon mod, just the Simple Voice Chat client mod.
+side = "server"
+capabilities = ["registries"]
+
+[native]
+game = "26.3"
+# Horizon SDK 7ec3f5b (2026-12-14). `cargo horizon-mod update` moves the pin to a newer build.
+horizon = "7ec3f5b46c2cd06bff377e8080bffef3e7edff19"
+mixins = "4b21053b491513f3991272cca1898e39889de06c"

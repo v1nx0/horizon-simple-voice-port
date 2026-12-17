@@ -1,0 +1,15 @@
+id = "voicechat_client"
+name = "Voice Chat (client, Simple Voice Chat compatible)"
+version = "0.1.0"
+description = "Proximity voice chat client for Horizon. Talks to any server running Simple Voice Chat 2.7 (compatibility version 21) or this port's server mod."
+authors = []
+api = "0.2"
+# Client only, like SVC's client: it never blocks joining a server that lacks it.
+side = "client"
+capabilities = ["registries"]
+
+[native]
+game = "26.3"
+# Horizon SDK 7ec3f5b (2026-12-14), the same pin as the server mod.
+horizon = "7ec3f5b46c2cd06bff377e8080bffef3e7edff19"
+mixins = "4b21053b491513f3991272cca1898e39889de06c"

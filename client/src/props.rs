@@ -1,0 +1,115 @@
+//! Java-properties config files, shared by the server and client mods (keep both copies identical).
+
+use std::collections::HashMap;
+use std::path::Path;
+
+
+/// One entry of a properties file: key, default text, comment lines.
+pub struct Entry {
+    pub key: &'static str,
+    pub default: String,
+    pub comments: &'static [&'static str],
+}
+
+pub fn load(path: &Path, header: &[String], entries: &[Entry]) -> HashMap<&'static str, String> {
+    let existing = std::fs::read_to_string(path).map(|t| parse_properties(&t)).unwrap_or_default();
+    let mut out = String::new();
+    for h in header {
+        out += &format!("# {h}\n");
+    }
+    let mut values = HashMap::new();
+    for e in entries {
+        let v = existing.get(e.key).cloned().unwrap_or_else(|| e.default.clone());
+        for c in e.comments {
+            out += &format!("# {c}\n");
+        }
+        out += &format!("{}={}\n", e.key, escape(&v));
+        values.insert(e.key, v);
+    }
+    // Rewrite so new keys and comments appear, like ConfigBuilder does on load.
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(path, out) {
+        log::warn!("Failed to save config {}: {e}", path.display());
+    }
+    values
+}
+
+/// Changes one saved value in place, keeping the file's comments and order.
+pub fn set(path: &Path, key: &str, value: &str) {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let line = format!("{key}={}", escape(value));
+    let is_key = |l: &str| {
+        let l = l.trim_start();
+        !l.starts_with(['#', '!']) && l.find(['=', ':']).is_some_and(|i| unescape(l[..i].trim()) == key)
+    };
+    let mut lines: Vec<&str> = text.lines().collect();
+    match lines.iter().position(|l| is_key(l)) {
+        Some(i) => lines[i] = &line,
+        None => lines.push(&line),
+    }
+    if let Err(e) = std::fs::write(path, lines.join("\n") + "\n") {
+        log::warn!("Failed to save config {}: {e}", path.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn set_replaces_one_value_and_keeps_comments() {
+        let p = std::env::temp_dir().join(format!("props-set-{}.properties", std::process::id()));
+        std::fs::write(&p, "# note\nmuted=true\n# muted=x\nother=1\n").unwrap();
+        super::set(&p, "muted", "false");
+        super::set(&p, "added", "a\\b");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "# note\nmuted=false\n# muted=x\nother=1\nadded=a\\\\b\n");
+        assert_eq!(super::parse_properties(&std::fs::read_to_string(&p).unwrap())["added"], "a\\b");
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// Java Properties lines: `key=value` or `key:value`, `#`/`!` comments, backslash escapes.
+pub fn parse_properties(text: &str) -> HashMap<String, String> {
+    text.lines()
+        .map(str::trim_start)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('!'))
+        .filter_map(|l| {
+            let i = l.find(['=', ':'])?;
+            Some((unescape(l[..i].trim()), unescape(l[i + 1..].trim_start())))
+        })
+        .collect()
+}
+
+fn escape(v: &str) -> String {
+    v.replace('\\', "\\\\").replace('\n', "\\n")
+}
+
+fn unescape(v: &str) -> String {
+    let mut out = String::new();
+    let mut it = v.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some(o) => out.push(o),
+            None => {}
+        }
+    }
+    out
+}
+
+pub fn int(v: &HashMap<&str, String>, k: &str, def: i32, min: i32, max: i32) -> i32 {
+    v[k].trim().parse::<i32>().ok().filter(|x| (min..=max).contains(x)).unwrap_or(def)
+}
+
+pub fn dbl(v: &HashMap<&str, String>, k: &str, def: f64, min: f64, max: f64) -> f64 {
+    v[k].trim().parse::<f64>().ok().filter(|x| (min..=max).contains(x)).unwrap_or(def)
+}
+
+pub fn boolean(v: &HashMap<&str, String>, k: &str, def: bool) -> bool {
+    v[k].trim().parse().unwrap_or(def)
+}

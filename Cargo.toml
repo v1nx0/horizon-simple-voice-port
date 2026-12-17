@@ -1,0 +1,16 @@
+[package]
+name = "mod-voicechat"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# The pinned SDK's API crate, fetched into .horizon/sdk/ by any `cargo horizon-mod` command.
+horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
+log = "0.4"
+aes-gcm = "0.10"
+# Already in the build through aes-gcm; used directly for protocol 18's AES-CBC.
+aes = "0.8"
+getrandom = "0.2"
+hmac = "0.12"
+sha2 = "0.10"
+uuid = "1"

@@ -1,0 +1,749 @@
+//! The Horizon side of the client: keys, plugin channels, the per-tick drive of the voice
+//! session, and the HUD icon.
+
+use crate::audio::Audio;
+use crate::config::ClientConfig;
+use crate::screen::{Ctx, Page, Pending, Ui};
+use crate::proto::{COMPATIBILITY_VERSION, ClientGroup, FromServer, InitData, PlayerState, ToServer, VolumeCategory, channel, split_host_port};
+use crate::voice::{MicSettings, MicTest, Session};
+use mod_api::{
+    ClientDisconnectingEvent, ClientHost, ClientModifiers, ClientPacketEvent, ClientTickPreEvent, Flow, Hooks, Identifier, KeyConflictContext,
+    KeyRegistration, Registrar, RegistrationContext, RenderGuiPostEvent, RenderPlayerPostEvent, ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent,
+    ScreenCharTypedPreEvent, ScreenMouseButtonReleasedPreEvent, ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent,
+    ScreenRenderPostEvent, ServerboundPlayPacket,
+};
+use std::collections::HashMap;
+use std::net::ToSocketAddrs;
+use uuid::Uuid;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Mutex;
+
+const MOD_ID: &str = "voicechat_client";
+const CONFIG: &str = "config/voicechat/voicechat-client.properties";
+
+#[derive(Default)]
+struct Client {
+    config: Option<ClientConfig>,
+    session: Option<Session>,
+    audio: Option<Audio>,
+    /// The secret was asked for in this world.
+    requested: bool,
+    /// The speaker test playing, with its own speaker when there's no voice connection.
+    test_sound: Option<(Option<Audio>, std::time::Instant)>,
+    /// When we joined this world: the HUD shows "disconnected" only after SVC's 5 s start-up.
+    joined_at: Option<std::time::Instant>,
+    /// The server answered: it has voice chat.
+    server_has_voice: bool,
+    /// Our muted/disabled state went to the server since connecting.
+    state_sent: bool,
+    /// The toggle keys' state last tick: a toggle fires once per press, not per auto-repeat.
+    keys_down: [bool; 3],
+    /// The voice chat menu or settings, while our mod screen is open.
+    ui: Option<Ui>,
+    /// The server's groups and every player's voice state (SVC's group and state managers).
+    groups: HashMap<Uuid, ClientGroup>,
+    states: HashMap<Uuid, PlayerState>,
+    group: Option<Uuid>,
+    own: Option<Uuid>,
+    groups_enabled: bool,
+    /// Plugin volume categories the server announced (SVC's `ClientCategoryManager`).
+    categories: HashMap<String, VolumeCategory>,
+    /// The settings' mic test while there's no voice connection, with its own audio devices.
+    mic_test: Option<(MicTest, Audio)>,
+}
+
+impl Client {
+    fn stop(&mut self) {
+        self.audio = None;
+        if let Some(s) = self.session.take() {
+            s.close();
+        }
+        self.state_sent = false;
+    }
+    fn reset(&mut self) {
+        self.stop();
+        self.requested = false;
+        self.joined_at = None;
+        self.server_has_voice = false;
+        self.groups.clear();
+        self.states.clear();
+        self.group = None;
+        self.own = None;
+        self.groups_enabled = false;
+        self.categories.clear();
+    }
+
+    /// SVC's `canEnable`: connected, with a speaker.
+    fn can_enable(&self) -> bool {
+        self.config.as_ref().is_some_and(|c| c.onboarding_finished) && self.session.is_some() && self.audio.as_ref().is_some_and(Audio::speaker_ok)
+    }
+
+    /// SVC's `applyForcedState`: a server-forced mute or deafen becomes our own setting too.
+    fn apply_forced_state(&mut self, host: &dyn ClientHost) -> bool {
+        let Some(own) = self.own.and_then(|id| self.states.get(&id)).cloned() else { return false };
+        let cfg = self.config(host);
+        let mut changed = false;
+        if own.force_muted && !cfg.muted {
+            cfg.set_muted(true);
+            changed = true;
+        }
+        if own.force_disabled && !cfg.disabled {
+            cfg.set_disabled(true);
+            changed = true;
+        }
+        changed
+    }
+
+    /// The screens' view of the client, while a screen is open and the config loaded.
+    fn ctx(&mut self) -> Option<(&mut Ui, Ctx<'_>)> {
+        let can_enable = self.can_enable();
+        let Client { ui: Some(ui), config: Some(cfg), session, groups, states, group, own, groups_enabled, categories, mic_test, .. } = self else { return None };
+        let test = mic_test.as_ref().map(|(t, _)| &*t.shared);
+        Some((ui, Ctx { cfg, session: session.as_ref(), groups, states, group: *group, own: *own, groups_enabled: *groups_enabled, categories, test, can_enable }))
+    }
+
+    fn restart_audio(&mut self) {
+        let (Some(s), Some(cfg)) = (&self.session, &self.config) else { return };
+        self.audio = None;
+        self.audio = Some(Audio::start(&cfg.microphone, &cfg.speaker, Some(s.mic_sender()), s.mixer.clone()));
+    }
+    fn config(&mut self, host: &dyn ClientHost) -> &mut ClientConfig {
+        self.config.get_or_insert_with(|| ClientConfig::load(&host.instance_dir().join(CONFIG)))
+    }
+    fn mic_settings(&self) -> Option<MicSettings> {
+        let c = self.config.as_ref()?;
+        Some(MicSettings {
+            muted: c.muted,
+            // SVC's `isDisabled`: off until the first-run setup is done.
+            disabled: c.disabled || !c.onboarding_finished,
+            activation: c.activation,
+            threshold_db: c.voice_activation_threshold,
+            voice_deactivation_delay: c.voice_deactivation_delay,
+            ptt_deactivation_delay: c.ptt_deactivation_delay,
+            gain_db: c.microphone_gain,
+            output_buffer: c.output_buffer_size as usize,
+            packet_threshold: c.audio_packet_threshold as usize,
+            denoise: c.denoiser,
+            vad: c.vad,
+        })
+    }
+}
+
+static CLIENT: Mutex<Option<Client>> = Mutex::new(None);
+
+fn with_client<R>(f: impl FnOnce(&mut Client) -> R) -> R {
+    f(CLIENT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Client::default))
+}
+
+/// SVC's `MicTestButton` with no connection: a microphone thread and speaker of its own.
+fn start_mic_test(c: &mut Client) -> Option<(MicTest, Audio)> {
+    let (mic, cfg) = (c.mic_settings()?, c.config.as_ref()?);
+    let test = MicTest::start(mic).map_err(|e| log::error!("Microphone testing error: {e}")).ok()?;
+    let audio = Audio::start(&cfg.microphone, &cfg.speaker, Some(test.mic_sender()), test.mixer.clone());
+    log::info!("Mic test audio channel opened");
+    Some((test, audio))
+}
+
+/// A raw plugin-channel message, as a vanilla `custom_payload` packet: SVC's channels are plain
+/// plugin channels on any server (Paper, Fabric or Horizon), not Horizon-negotiated payloads.
+fn send_raw(host: &mut dyn ClientHost, channel: &str, data: &[u8]) {
+    let mut body = crate::proto::Writer::default();
+    body.utf(channel, 32767).raw(data);
+    let Ok(id) = Identifier::parse("minecraft:custom_payload") else { return };
+    if let Err(e) = host.send_packet(ServerboundPlayPacket::new(id, body.0)) {
+        log::warn!("{channel} not sent: {e:?}");
+    }
+}
+
+/// SVC's PTTKeyHandler: the bound key's raw state, so push to talk works with a screen open
+/// (the inventory, the settings' mic test).
+// shortcut: a mouse-button binding uses the mapping's state (no raw mouse read in the API), so it stops while a screen is open; switch when Horizon exposes mouse buttons.
+fn held(host: &dyn ClientHost, id: &str) -> bool {
+    match host.mod_key(MOD_ID, id) {
+        Some((key, _)) if key.starts_with("key.keyboard.") => key != "key.keyboard.unknown" && host.is_key_down(&key),
+        _ => host.is_down(MOD_ID, id),
+    }
+}
+
+/// A message over the hotbar, as SVC's `sendOverlayMessage`.
+fn overlay(host: &mut dyn ClientHost, key: &str) {
+    let text = crate::screen::tr(&*host, key, &[]);
+    let _ = host.show_action_bar(crate::screen::coloured(text, "white"));
+}
+
+fn send(host: &mut dyn ClientHost, p: &ToServer) {
+    send_raw(host, p.channel(), &p.encode());
+}
+
+/// Runs `f` on the open voice chat screen, if our mod screen is the one open.
+fn with_ui<R>(host: &dyn ClientHost, f: impl FnOnce(&mut Ui, &mut Ctx) -> R) -> Option<R> {
+    if host.mod_screen() != Some(MOD_ID) {
+        return None;
+    }
+    with_client(|c| c.ctx().map(|(ui, mut ctx)| f(ui, &mut ctx)))
+}
+
+// ---------------------------------------------------------------- logging
+
+struct StderrLogger;
+
+impl log::Log for StderrLogger {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Info
+    }
+    fn log(&self, r: &log::Record) {
+        if self.enabled(r.metadata()) && r.target().starts_with("mod_voicechat_client") {
+            eprintln!("[voicechat] {}: {}", r.level(), r.args());
+        }
+    }
+    fn flush(&self) {}
+}
+
+// ---------------------------------------------------------------- the secret
+
+/// `voicechat:secret`: the server has voice chat; open the UDP session to it.
+fn on_secret(host: &mut dyn ClientHost, data: &[u8]) {
+    let Ok(init) = InitData::decode(data) else { return log::warn!("Unreadable voice chat secret packet") };
+    let game_host = host.client_session().client_server().and_then(|s| s.address).unwrap_or_else(|| "127.0.0.1".into());
+    let (voice_host, port) = init.voice_address(split_host_port(&game_host).0);
+    with_client(|c| {
+        c.stop();
+        // An offline mic test would hold the microphone alongside the new connection.
+        c.mic_test = None;
+        c.server_has_voice = true;
+        c.own = Some(init.player_uuid);
+        c.groups_enabled = init.groups_enabled;
+        c.config(host);
+        let Some(mic) = c.mic_settings() else { return };
+        let addr = match (voice_host.as_str(), port).to_socket_addrs().map(|mut a| a.next()) {
+            Ok(Some(a)) => a,
+            _ => return log::error!("Can't resolve the voice server {voice_host}:{port}"),
+        };
+        log::info!("Connecting to the voice server at {addr}");
+        match Session::connect(init, addr, mic) {
+            Ok(s) => {
+                let cfg = c.config.as_ref().expect("loaded above");
+                c.audio = Some(Audio::start(&cfg.microphone, &cfg.speaker, Some(s.mic_sender()), s.mixer.clone()));
+                c.session = Some(s);
+            }
+            Err(e) => log::error!("Voice connection failed: {e}"),
+        }
+    });
+}
+
+// ---------------------------------------------------------------- HUD
+
+/// SVC's HUD icon, in its order: our own 16x16 icons in `assets/voicechat_client/textures/gui/sprites/hud/`.
+fn icon(c: &Client) -> Option<&'static str> {
+    let cfg = c.config.as_ref().filter(|c| c.onboarding_finished)?;
+    let joined = c.joined_at?;
+    let s = c.session.as_ref().filter(|s| s.is_connected());
+    let own = c.own.and_then(|id| c.states.get(&id));
+    let (force_muted, force_disabled) = own.map_or((false, false), |o| (o.force_muted, o.force_disabled));
+    Some(match s {
+        // Not connected (no voice on this server, or it dropped): after the start-up grace.
+        None if joined.elapsed() < std::time::Duration::from_secs(5) => return None,
+        None => "disconnected",
+        Some(_) if force_disabled => "speaker_forced_off",
+        Some(_) if cfg.disabled => "speaker_off",
+        Some(_) if force_muted => "microphone_forced_off",
+        Some(_) if cfg.muted => "microphone_off",
+        Some(s) if s.shared.talking.load(Relaxed) => {
+            if s.shared.whisper.load(Relaxed) { "whisper" } else { "microphone" }
+        }
+        Some(_) => return None,
+    })
+}
+
+// ---------------------------------------------------------------- hooks
+
+#[derive(Default)]
+struct VoicechatClientMod;
+
+#[mod_api::horizon_mod]
+impl Hooks for VoicechatClientMod {
+    fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+        if log::set_logger(&StderrLogger).is_ok() {
+            log::set_max_level(log::LevelFilter::Info);
+        }
+        // SVC's keys and defaults: push to talk and whisper start unbound.
+        for (id, key) in [
+            ("push_to_talk", "key.keyboard.unknown"),
+            ("whisper", "key.keyboard.unknown"),
+            ("mute_microphone", "key.keyboard.m"),
+            ("disable_voice_chat", "key.keyboard.n"),
+            ("hide_icons", "key.keyboard.h"),
+            ("voice_chat", "key.keyboard.v"),
+            ("voice_chat_settings", "key.keyboard.unknown"),
+            ("voice_chat_group", "key.keyboard.unknown"),
+            ("voice_chat_adjust_volumes", "key.keyboard.unknown"),
+        ] {
+            r.register_key_mapping(
+                KeyRegistration::new(id, key).label(&format!("key.{id}")).modifiers(ClientModifiers::default()).category("key.category.voicechat.voicechat").context(KeyConflictContext::InGame),
+            );
+        }
+    }
+
+    fn client_packet(&self, host: &mut dyn ClientHost, event: &mut ClientPacketEvent<'_>) {
+        let Some(p) = &event.packet.custom_payload else { return };
+        if p.channel == channel::SECRET {
+            return on_secret(host, &p.data);
+        }
+        if !channel::TO_CLIENT.contains(&p.channel.as_str()) {
+            return;
+        }
+        let msg = match FromServer::decode(&p.channel, &p.data) {
+            Ok(Some(m)) => m,
+            Ok(None) => return,
+            Err(_) => return log::warn!("Unreadable {} packet", p.channel),
+        };
+        let wrong_password = with_client(|c| match msg {
+            FromServer::PlayerState(s) => {
+                c.config(host).remember_name(s.uuid, &s.name, true);
+                if s.disconnected {
+                    if let Some(session) = &c.session {
+                        session.close_channel(s.uuid);
+                    }
+                }
+                c.states.insert(s.uuid, s);
+                if c.apply_forced_state(host) {
+                    c.state_sent = false;
+                }
+                None
+            }
+            FromServer::PlayerStates(all) => {
+                let cfg = c.config(host);
+                for s in &all {
+                    cfg.remember_name(s.uuid, &s.name, false);
+                }
+                cfg.save_names();
+                c.states = all.into_iter().map(|s| (s.uuid, s)).collect();
+                if c.apply_forced_state(host) {
+                    c.state_sent = false;
+                }
+                None
+            }
+            FromServer::AddCategory(cat) => {
+                log::debug!("Added category {}", cat.id);
+                c.categories.insert(cat.id.clone(), cat);
+                None
+            }
+            FromServer::RemoveCategory(id) => {
+                c.categories.remove(&id);
+                None
+            }
+            FromServer::RemovePlayerState(id) => {
+                c.states.remove(&id);
+                None
+            }
+            FromServer::AddGroup(g) => {
+                c.groups.insert(g.id, g);
+                None
+            }
+            FromServer::RemoveGroup(id) => {
+                c.groups.remove(&id);
+                None
+            }
+            FromServer::JoinedGroup { group, wrong_password } => {
+                if !wrong_password {
+                    c.group = group;
+                    let known = group.is_some_and(|g| c.groups.contains_key(&g));
+                    if let Some(ui) = &mut c.ui {
+                        ui.joined(group, known);
+                    }
+                }
+                if wrong_password { Some(c.ui.as_ref().is_some_and(Ui::closes_on_wrong_password)) } else { None }
+            }
+        });
+        if let Some(close) = wrong_password {
+            // SVC closes the join, create and password screens, and says so over the hotbar in dark red.
+            if close {
+                host.mod_screen_close(MOD_ID);
+            }
+            let text = crate::screen::tr(&*host, "message.voicechat.wrong_password", &[]);
+            let _ = host.show_action_bar(crate::screen::coloured(text, "dark_red"));
+        }
+    }
+
+    fn client_tick_pre(&self, host: &mut dyn ClientHost, _: &mut ClientTickPreEvent) {
+        with_client(|c| {
+            if host.local_player().is_none() {
+                if c.requested {
+                    c.reset();
+                }
+                return;
+            }
+            c.config(host);
+            if !c.requested {
+                c.requested = true;
+                // SVC shows no icons in an unshared singleplayer world, where we have no voice server.
+                let integrated = host.client_session().client_server().is_some_and(|s| s.integrated_local);
+                c.joined_at = (!integrated).then(std::time::Instant::now);
+                if c.config(host).mute_on_join {
+                    c.config(host).set_muted(true);
+                }
+                // SVC's OnboardingManager.onJoinWorld: point at the menu key until set up.
+                if !c.config(host).onboarding_finished {
+                    let key = host.mod_key(MOD_ID, "voice_chat").map_or_else(|| "key.keyboard.unknown".to_owned(), |k| k.0);
+                    let name = host.translate(&key).unwrap_or_else(|| key.rsplit('.').next().unwrap_or(&key).to_uppercase());
+                    let mut style = mod_api::text::TextStyle::default();
+                    style.bold = Some(true);
+                    style.underlined = Some(true);
+                    let template = crate::screen::tr(host, "message.voicechat.set_up", &[]);
+                    let (before, after) = template.split_once("%s").unwrap_or((&template, ""));
+                    let line = crate::screen::coloured("[Voice Chat]", "green")
+                        .append(mod_api::Text::literal(format!(" {before}")))
+                        .append(mod_api::Text::literal(name).with_style(style))
+                        .append(mod_api::Text::literal(after));
+                    let _ = host.chat_line(line);
+                }
+                // Tell the server which channels we listen on, as Fabric and Paper clients do.
+                let names: Vec<&str> = channel::TO_SERVER.iter().chain(channel::TO_CLIENT.iter()).copied().collect();
+                send_raw(host, "minecraft:register", names.join("\0").as_bytes());
+                send(host, &ToServer::RequestSecret { compatibility_version: COMPATIBILITY_VERSION });
+            }
+            let mut changed = false;
+            // Clicks also count auto-repeats; a press counts once, a tap shorter than a tick included.
+            let keys = ["mute_microphone", "disable_voice_chat", "hide_icons"].map(|id| {
+                let mut clicked = false;
+                while host.consume_click(MOD_ID, id) {
+                    clicked = true;
+                }
+                (clicked, host.is_down(MOD_ID, id))
+            });
+            // SVC's KeyEvents while onboarding: any voice chat key opens the setup, nothing else.
+            let onboarding = !c.config(host).onboarding_finished;
+            if onboarding {
+                let mut any = keys.iter().any(|k| k.0);
+                for id in ["push_to_talk", "whisper", "voice_chat", "voice_chat_settings", "voice_chat_group", "voice_chat_adjust_volumes"] {
+                    while host.consume_click(MOD_ID, id) {
+                        any = true;
+                    }
+                }
+                if any && c.ui.is_none() && host.mod_screen_open(MOD_ID) {
+                    c.ui = Some(Ui::new(Page::Onboarding(crate::screen::Step::Intro)));
+                }
+            }
+            let [mute, disable, hide] = [0, 1, 2].map(|i| (keys[i].0 || keys[i].1) && !c.keys_down[i] && !onboarding);
+            c.keys_down = keys.map(|k| k.1);
+            // SVC's KeyEvents: a forced mute or deafen can't be toggled, and says so.
+            let (force_muted, force_disabled) = c.own.and_then(|id| c.states.get(&id)).map_or((false, false), |s| (s.force_muted, s.force_disabled));
+            if mute && force_muted {
+                overlay(host, "message.voicechat.mute.forced");
+            } else if mute {
+                let cfg = c.config(host);
+                cfg.set_muted(!cfg.muted);
+                changed = true;
+            }
+            if disable && force_disabled {
+                overlay(host, "message.voicechat.disable.forced");
+            } else if disable {
+                let cfg = c.config(host);
+                cfg.set_disabled(!cfg.disabled);
+                changed = true;
+            }
+            if hide {
+                let cfg = c.config(host);
+                cfg.hide_icons = !cfg.hide_icons;
+                cfg.save("hide_icons", cfg.hide_icons);
+                let hidden = cfg.hide_icons;
+                overlay(host, if hidden { "message.voicechat.icons_hidden" } else { "message.voicechat.icons_visible" });
+            }
+            let connected = c.session.as_ref().is_some_and(|s| s.is_connected());
+            for id in ["push_to_talk", "whisper"] {
+                let mut clicked = false;
+                while host.consume_click(MOD_ID, id) {
+                    clicked = true;
+                }
+                if clicked && !connected {
+                    overlay(host, "message.voicechat.voice_chat_not_connected");
+                }
+            }
+            let group_page = if c.group.is_some_and(|g| c.groups.contains_key(&g)) { Page::Group } else { Page::JoinGroup };
+            let mut open = None;
+            // SVC: Ctrl+Alt with the menu key starts the setup again.
+            let alt = ["key.keyboard.left.alt", "key.keyboard.right.alt"].iter().any(|k| host.is_key_down(k));
+            let ctrl = ["key.keyboard.left.control", "key.keyboard.right.control"].iter().any(|k| host.is_key_down(k));
+            if alt && ctrl && host.consume_click(MOD_ID, "voice_chat") {
+                while host.consume_click(MOD_ID, "voice_chat") {}
+                let cfg = c.config(host);
+                cfg.onboarding_finished = false;
+                cfg.save("onboarding_finished", false);
+                overlay(host, "message.voicechat.onboarding.reset");
+                changed = true;
+            }
+            for (id, page) in [("voice_chat", Page::Main), ("voice_chat_settings", Page::Settings), ("voice_chat_group", group_page), ("voice_chat_adjust_volumes", crate::screen::volumes_page())] {
+                if !host.consume_click(MOD_ID, id) {
+                    continue;
+                }
+                if id == "voice_chat_group" && !(c.groups_enabled && c.session.is_some()) {
+                    overlay(host, "message.voicechat.groups_disabled");
+                } else {
+                    open = Some(page);
+                }
+            }
+            if let Some(page) = open.filter(|_| host.mod_screen_open(MOD_ID)) {
+                c.ui = Some(Ui::new(page));
+            }
+            let mut sends = Vec::new();
+            let mut restart = false;
+            let mut toggle_test = false;
+            let mut finish = None;
+            let mut test_speaker = false;
+            if let Some(ui) = &mut c.ui {
+                for p in std::mem::take(&mut ui.pending) {
+                    match p {
+                        Pending::Close => host.mod_screen_close(MOD_ID),
+                        Pending::BindPtt(key) => {
+                            host.set_keybind(MOD_ID, "push_to_talk", &key, 0);
+                        }
+                        Pending::StateChanged => changed = true,
+                        Pending::Send(p) => sends.push(p),
+                        Pending::RestartAudio => restart = true,
+                        Pending::MicTest => toggle_test = true,
+                        Pending::FinishOnboarding(open_menu) => finish = Some(open_menu),
+                        Pending::TestSpeaker => test_speaker = true,
+                    }
+                }
+                if host.mod_screen() != Some(MOD_ID) {
+                    // Closed (Escape or the menu key): the mic test ends with the screen, as in SVC.
+                    c.ui = None;
+                    if let Some(s) = &c.session {
+                        s.shared.mic_test.store(false, Relaxed);
+                    }
+                    c.mic_test = None;
+                }
+            }
+            if let Some(open_menu) = finish {
+                // SVC's finishOnboarding: muted for voice activation, not deafened, done.
+                let cfg = c.config(host);
+                let voice = cfg.activation == crate::config::Activation::Voice;
+                cfg.set_muted(voice);
+                cfg.set_disabled(false);
+                cfg.onboarding_finished = true;
+                cfg.save("onboarding_finished", true);
+                changed = true;
+                if open_menu {
+                    c.ui = Some(Ui::new(Page::Main));
+                } else {
+                    host.mod_screen_close(MOD_ID);
+                }
+            }
+            // SVC's TestSoundPlayer: one at a time, through the voice speaker or a speaker of its own.
+            if c.test_sound.as_ref().is_some_and(|(_, at)| at.elapsed() > std::time::Duration::from_millis(450 + 20 * 16 + 250)) {
+                c.test_sound = None;
+            }
+            if test_speaker && c.test_sound.is_none() {
+                const TEST: Uuid = crate::audio::TEST_SOUND;
+                let sound = crate::audio::test_sound();
+                let own = match (&c.session, &c.audio) {
+                    (Some(s), Some(_)) => {
+                        s.mixer.lock().unwrap_or_else(|e| e.into_inner()).play(TEST, &sound);
+                        None
+                    }
+                    _ => c.config.as_ref().map(|cfg| {
+                        let mixer: std::sync::Arc<Mutex<crate::audio::Mixer>> = Default::default();
+                        mixer.lock().unwrap_or_else(|e| e.into_inner()).play(TEST, &sound);
+                        Audio::start("", &cfg.speaker, None, mixer)
+                    }),
+                };
+                c.test_sound = Some((own, std::time::Instant::now()));
+            }
+            if toggle_test {
+                c.mic_test = if c.mic_test.is_some() { None } else { start_mic_test(c) };
+            }
+            if let (Some((t, _)), Some(mic)) = (&c.mic_test, c.mic_settings()) {
+                *t.shared.mic.lock().unwrap_or_else(|e| e.into_inner()) = mic;
+                t.shared.ptt.store(held(host, "push_to_talk"), Relaxed);
+                t.shared.whisper.store(held(host, "whisper"), Relaxed);
+            }
+            if restart {
+                c.restart_audio();
+            }
+            for p in &sends {
+                send(host, p);
+            }
+            if c.session.as_ref().is_some_and(Session::timed_out) {
+                log::info!("Voice connection timed out; reconnecting");
+                c.reset();
+                return;
+            }
+            let (Some(mic), Some(cfg), Some(s)) = (c.mic_settings(), c.config.as_ref(), c.session.as_ref()) else { return };
+            *s.shared.mic.lock().unwrap_or_else(|e| e.into_inner()) = mic;
+            s.shared.ptt.store(held(host, "push_to_talk"), Relaxed);
+            s.shared.whisper.store(held(host, "whisper"), Relaxed);
+            if s.is_connected() && (changed || !c.state_sent) {
+                c.state_sent = true;
+                send(host, &ToServer::UpdateState { muted: cfg.muted, disabled: cfg.disabled || !cfg.onboarding_finished });
+            }
+            if cfg.disabled || !cfg.onboarding_finished {
+                s.mixer.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            } else if let Some(cam) = host.camera() {
+                s.update_positions(cam.position, cam.yaw, cfg.voice_chat_volume as f32, cfg.audio_type != crate::config::AudioType::Off, |p| {
+                    host.player(p.as_u128()).and_then(|p| p.entity().eye_position(&*host))
+                }, |id, category| {
+                    // SVC's AudioChannel: a player's own volume, else its category's, else "other".
+                    (if cfg.usernames.contains_key(&id) || c.states.contains_key(&id) {
+                        cfg.player_volume(id)
+                    } else if let Some(cat) = category {
+                        cfg.effective_category_volume(cat, &c.categories)
+                    } else {
+                        cfg.category_volume("other")
+                    }) as f32
+                });
+            }
+        });
+    }
+
+    fn client_disconnecting(&self, _: &dyn ClientHost, _: &mut ClientDisconnectingEvent) {
+        with_client(Client::reset);
+    }
+
+    fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
+        let mouse = event.screen.mouse;
+        with_ui(host, |ui, ctx| ui.draw(&mut *event.draw, host, ctx, mouse));
+    }
+
+    fn screen_mouse_button_pressed_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseButtonPressedPreEvent<'_>) -> Flow {
+        let (at, button, modifiers) = (event.screen.mouse, event.button, event.modifiers);
+        flow(with_ui(host, |ui, ctx| ui.press(host, ctx, at, button, modifiers)))
+    }
+
+    fn screen_mouse_dragged_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseDraggedPreEvent<'_>) -> Flow {
+        let (at, button) = (event.screen.mouse, event.button);
+        flow(with_ui(host, |ui, ctx| ui.dragged(host, ctx, at, button)))
+    }
+
+    fn screen_mouse_button_released_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseButtonReleasedPreEvent<'_>) -> Flow {
+        let button = event.button;
+        flow(with_ui(host, |ui, ctx| ui.released(ctx, button)))
+    }
+
+    fn screen_mouse_scrolled_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseScrolledPreEvent<'_>) -> Flow {
+        let dy = event.scroll[1];
+        flow(with_ui(host, |ui, ctx| ui.scrolled(host, ctx, dy)))
+    }
+
+    fn screen_key_pressed_pre(&self, host: &dyn ClientHost, event: &mut ScreenKeyPressedPreEvent<'_>) -> Flow {
+        let (key, modifiers) = (event.key, event.modifiers);
+        flow(with_ui(host, |ui, _| ui.key(host, key, modifiers)))
+    }
+
+    fn screen_char_typed_pre(&self, host: &dyn ClientHost, event: &mut ScreenCharTypedPreEvent<'_>) -> Flow {
+        let c = event.c;
+        flow(with_ui(host, |ui, _| ui.typed(host, c)))
+    }
+
+    /// SVC's `onRenderName`: the voice icon right of another player's name tag.
+    fn render_player_post(&self, host: &dyn ClientHost, event: &mut RenderPlayerPostEvent<'_>) {
+        if event.who.local || host.hud_mode() != mod_api::HudMode::AllVisible {
+            return;
+        }
+        let Some(icon) = with_client(|c| nametag_icon(c, event.who.name)) else { return };
+        let Some(cam) = host.camera() else { return };
+        let Ok(width) = event.draw.text_width(&mod_api::Text::literal(event.who.name)) else { return };
+        let quad = nametag_quad(event.player.body_yaw, cam.yaw, cam.pitch, (width / 2.0).floor() + 2.0);
+        event.draw.quad(&format!("voicechat_client:entity/nametag/{icon}"), quad, [0.0, 0.0, 16.0, 16.0], 0xFFFFFF);
+    }
+
+    fn render_gui_post(&self, _: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
+        let draw = &mut *event.draw;
+        let Some((name, pos, scale)) = with_client(|c| {
+            let cfg = c.config.as_ref()?;
+            if cfg.hide_icons || !cfg.show_hud_icons {
+                return None;
+            }
+            if cfg.show_group_hud {
+                let Client { config: Some(cfg), session, groups, states, group, own, groups_enabled, categories, .. } = c else { return None };
+                let ctx = Ctx { cfg, session: session.as_ref(), groups, states, group: *group, own: *own, groups_enabled: *groups_enabled, categories, test: None, can_enable: true };
+                crate::screen::draw_group_hud(draw, &ctx);
+            }
+            let cfg = c.config.as_ref()?;
+            Some((icon(c)?, cfg.hud_icon_pos.map(|p| p as f32), cfg.hud_icon_scale as f32))
+        }) else {
+            return;
+        };
+        // SVC's renderIcon: a negative position counts from the right or bottom, and the icon
+        // then sits on the other side of it; the scale grows it from that corner.
+        let [w, h] = draw.size();
+        let [x, y] = [if pos[0] < 0.0 { w + pos[0] } else { pos[0] }, if pos[1] < 0.0 { h + pos[1] } else { pos[1] }];
+        let size = 16.0 * scale;
+        let dst = [if pos[0] < 0.0 { x - size } else { x }, if pos[1] < 0.0 { y - size } else { y }, size, size];
+        if !draw.sprite(&format!("{MOD_ID}:gui/sprites/hud/{name}"), [0.0, 0.0, 16.0, 16.0], dst, None) {
+            // No texture (resources not loaded yet): a plain marker in the same place.
+            let colour = if name == "microphone" || name == "whisper" { 0xFF4CAF50 } else { 0xFFE53935 };
+            draw.fill(dst, colour);
+        }
+    }
+}
+
+fn flow(handled: Option<bool>) -> Flow {
+    if handled == Some(true) { Flow::Cancel } else { Flow::Continue }
+}
+
+/// Which icon SVC puts by a player's name, in its order; None for none.
+fn nametag_icon(c: &Client, name: &str) -> Option<&'static str> {
+    let cfg = c.config.as_ref()?;
+    if cfg.hide_icons || !cfg.show_nametag_icons || !cfg.onboarding_finished || c.joined_at.is_none() {
+        return None;
+    }
+    let Some(s) = c.states.values().find(|s| s.name == name) else {
+        // A player the server never told us about: a fake player (a bot).
+        return cfg.show_fake_players_disconnected.then_some("disconnected");
+    };
+    let session = c.session.as_ref();
+    let own_group = c.own.and_then(|id| c.states.get(&id)).and_then(|o| o.group);
+    Some(if session.is_some_and(|v| v.is_whispering(s.uuid)) {
+        "whisper_speaker"
+    } else if session.is_some_and(|v| v.is_speaking(s.uuid)) {
+        "speaker"
+    } else if s.disconnected {
+        "disconnected"
+    } else if s.group.is_some() && s.group != own_group {
+        "group"
+    } else if s.force_disabled {
+        "speaker_forced_off"
+    } else if s.disabled {
+        "speaker_off"
+    } else if s.force_muted {
+        "microphone_forced_off"
+    } else if s.muted {
+        "microphone_off"
+    } else {
+        return None;
+    })
+}
+
+/// The icon's corners in the player's render frame (feet, +z the way the body faces, +x its
+/// left, +y up): 10 name-tag pixels square, `offset` pixels right of the name's centre, as SVC
+/// places it 0.5 above the name tag's attachment (a standing player's 1.8), facing the camera.
+fn nametag_quad(body_yaw: f32, cam_yaw: f32, cam_pitch: f32, offset: f32) -> [[f32; 3]; 4] {
+    const PX: f32 = 0.025;
+    let (by, cy, cp) = (body_yaw.to_radians(), cam_yaw.to_radians(), cam_pitch.to_radians());
+    let right = [-cy.cos(), 0.0, -cy.sin()];
+    let fwd = [-cy.sin() * cp.cos(), -cp.sin(), cy.cos() * cp.cos()];
+    let up = [right[1] * fwd[2] - right[2] * fwd[1], right[2] * fwd[0] - right[0] * fwd[2], right[0] * fwd[1] - right[1] * fwd[0]];
+    // World axes into the body's: x along its left, z along its facing.
+    let body = |v: [f32; 3]| [v[0] * by.cos() + v[2] * by.sin(), v[1], -v[0] * by.sin() + v[2] * by.cos()];
+    let at = |x: f32, y: f32| {
+        let w = [0, 1, 2].map(|i| (right[i] * x - up[i] * y) * PX);
+        let b = body(w);
+        [b[0], b[1] + 2.3, b[2]]
+    };
+    let (x0, x1, y0, y1) = (offset, offset + 10.0, 0.25, 10.25);
+    [at(x0, y0), at(x0, y1), at(x1, y1), at(x1, y0)]
+}
+
+#[cfg(test)]
+mod nametag_tests {
+    #[test]
+    fn icon_faces_the_camera_right_of_the_name() {
+        // Camera and body both facing south (+z): screen right is world -x, which is the body's -x.
+        let q = super::nametag_quad(0.0, 0.0, 0.0, 10.0);
+        assert!((q[0][0] + 0.25).abs() < 1e-5 && q[2][0] < q[0][0]);
+        assert!(q[0][1] > q[1][1] && (q[0][1] - 2.29375).abs() < 1e-4);
+        // Body turned to face west (90): world -x is the body's forward, +z.
+        let q = super::nametag_quad(90.0, 0.0, 0.0, 10.0);
+        assert!((q[0][2] - 0.25).abs() < 1e-5 && q[0][0].abs() < 1e-5);
+    }
+}
