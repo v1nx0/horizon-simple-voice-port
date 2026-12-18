@@ -47,7 +47,14 @@ A Rust port of [Simple Voice Chat](https://github.com/henkelmax/simple-voice-cha
 
 **Players:** add `voicechat_client.hmod` to your Horizon instance. The first time you join a server with voice chat, press **V** to run the setup.
 
-**Voice in your own worlds (singleplayer and LAN):** add `voicechat.hmod` to your instance as well. When you open your world to LAN, friends who have Simple Voice Chat (this client mod or the Java one) get voice chat too. They don't need the server mod. Turn it off with `run_local_server=false` in `config/voicechat/voicechat-client.properties`.
+**Voice in your own worlds (singleplayer and LAN):** the player who opens the world needs **both** mods: `voicechat_client.hmod` and `voicechat.hmod`. Horizon keeps client and server code in separate mods, so the client mod alone can't run the voice server, even after you open to LAN. Press **Build** in the launcher after adding the server mod.
+
+| Player | Needs |
+|---|---|
+| Opens the LAN world (host), or plays singleplayer | `voicechat_client.hmod` **and** `voicechat.hmod` |
+| Joins the LAN world | `voicechat_client.hmod` only (or the Java Simple Voice Chat mod) |
+
+Without the server mod the voice chat screen says *No speaker available* (the Java mod's wording when it isn't connected). To turn voice off in your own worlds, set `run_local_server=false` in `config/voicechat/voicechat-client.properties`.
 
 > [!NOTE]
 > In a LAN world the voice server listens on a random UDP port. Windows asks once per game build whether the game may use the network: allow it, or friends join but have no voice.
