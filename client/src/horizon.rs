@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::net::ToSocketAddrs;
 use uuid::Uuid;
 use std::sync::atomic::Ordering::Relaxed;
+use std::io::Write;
 use std::sync::Mutex;
 
 const MOD_ID: &str = "voicechat_client";
@@ -290,6 +291,18 @@ fn with_ui<R>(host: &dyn ClientHost, f: impl FnOnce(&mut Ui, &mut Ctx) -> R) -> 
 
 struct StderrLogger;
 
+/// `logs/voicechat_client.log` in the instance: a client mod has no game-log call, and with no
+/// server mod in the build stderr is all there is.
+static LOG_FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+fn open_log_file(host: &dyn ClientHost) {
+    let mut file = LOG_FILE.lock().unwrap_or_else(|e| e.into_inner());
+    if file.is_none() {
+        let dir = host.instance_dir().join("logs");
+        *file = std::fs::create_dir_all(&dir).and_then(|()| std::fs::File::create(dir.join("voicechat_client.log"))).ok();
+    }
+}
+
 impl log::Log for StderrLogger {
     fn enabled(&self, m: &log::Metadata) -> bool {
         m.level() <= log::Level::Info
@@ -297,6 +310,11 @@ impl log::Log for StderrLogger {
     fn log(&self, r: &log::Record) {
         if self.enabled(r.metadata()) && r.target().starts_with("mod_voicechat_client") {
             eprintln!("[voicechat] {}: {}", r.level(), r.args());
+            if let Some(f) = LOG_FILE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                let (h, m, sec) = (secs / 3600 % 24, secs / 60 % 60, secs % 60);
+                let _ = writeln!(f, "[{h:02}:{m:02}:{sec:02} UTC] {}: {}", r.level(), r.args());
+            }
         }
     }
     fn flush(&self) {}
@@ -401,6 +419,11 @@ impl Hooks for VoicechatClientMod {
 
     fn client_packet(&self, host: &mut dyn ClientHost, event: &mut ClientPacketEvent<'_>) {
         let Some(p) = &event.packet.custom_payload else { return };
+        if p.channel == "minecraft:register" {
+            let names = String::from_utf8_lossy(&p.data);
+            let voice: Vec<&str> = names.split('\0').filter(|n| n.starts_with("voicechat:")).collect();
+            log::info!("The server listens on {} voice chat channels{}", voice.len(), if voice.is_empty() { "" } else { ": it has voice chat" });
+        }
         if p.channel == channel::SECRET {
             return on_secret(host, &p.data);
         }
@@ -490,6 +513,9 @@ impl Hooks for VoicechatClientMod {
             }
             c.config(host);
             if !c.requested {
+                open_log_file(host);
+                let address = host.client_session().client_server().and_then(|s| s.address).unwrap_or_default();
+                log::info!("Joined {}", if address.is_empty() { "a world" } else { &address });
                 c.requested = true;
                 // In this window's own world the icons wait for the voice server's secret: the
                 // server mod runs there only when installed with run_local_server on.
