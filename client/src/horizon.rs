@@ -7,7 +7,7 @@ use crate::screen::{Ctx, Page, Pending, Ui};
 use crate::proto::{COMPATIBILITY_VERSION, ClientGroup, FromServer, InitData, PlayerState, ToServer, VolumeCategory, channel, split_host_port};
 use crate::voice::{MicSettings, MicTest, Session};
 use mod_api::{
-    ClientDisconnectingEvent, ClientHost, CommandEvent, ClientModifiers, ClientPacketEvent, ClientTickPreEvent, Flow, Hooks, MouseButtonPreEvent, Identifier, KeyConflictContext,
+    ClientChatReceivedEvent, ClientDisconnectingEvent, ClientHost, CommandEvent, ClientModifiers, ClientPacketEvent, ClientTickPreEvent, Flow, Hooks, MouseButtonPreEvent, Identifier, KeyConflictContext,
     KeyRegistration, Registrar, RegistrationContext, RenderGuiPostEvent, RenderPlayerPostEvent, ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent,
     ScreenCharTypedPreEvent, ScreenMouseButtonReleasedPreEvent, ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent,
     ScreenRenderPostEvent, ServerboundPlayPacket,
@@ -31,8 +31,8 @@ struct Client {
     requested: bool,
     /// The last secret request and how many were sent: a proxy can drop the first.
     last_request: Option<(std::time::Instant, u8)>,
-    /// The compatibility version of the last request, and the one the server last answered:
-    /// after a proxy move, ask that one first. Kept through `reset`.
+    /// The compatibility version of the last request, and the one the server last answered or
+    /// said it speaks: after a proxy move, ask only that one. Kept through `reset`.
     asked_version: i32,
     answered_version: Option<i32>,
     /// The speaker test playing, with its own speaker when there's no voice connection.
@@ -231,11 +231,11 @@ const SECRET_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 fn request_secret(host: &mut dyn ClientHost, c: &mut Client, n: u8) {
     let names: Vec<&str> = channel::TO_SERVER.iter().chain(channel::TO_CLIENT.iter()).copied().collect();
     send_raw(host, "minecraft:register", names.join("\0").as_bytes());
-    // An SVC 2.6.x server only accepts version 20 and answers 21 with "incompatible", so every
-    // other try asks as 20; the secret's format says which one the server took.
-    let first = c.answered_version.unwrap_or(COMPATIBILITY_VERSION);
-    let other = if first == COMPATIBILITY_VERSION { 20 } else { COMPATIBILITY_VERSION };
-    let version = if n % 2 == 1 { first } else { other };
+    // An SVC 2.6.x server only accepts version 20 and answers 21 with "incompatible": the first
+    // try asks as 21, every later one as 20, never back. The server makes one secret per stay and
+    // ignores later requests, and SVC's proxy reads that secret by the version last asked: a 21
+    // passing the proxy before a slow secret makes the proxy drop it, and voice never comes.
+    let version = c.answered_version.unwrap_or(if n == 1 { COMPATIBILITY_VERSION } else { 20 });
     c.asked_version = version;
     send(host, &ToServer::RequestSecret { compatibility_version: version });
     c.last_request = Some((std::time::Instant::now(), n));
@@ -865,6 +865,24 @@ impl Hooks for VoicechatClientMod {
                 });
             }
         });
+    }
+
+    fn client_chat_received(&self, host: &mut dyn ClientHost, event: &mut ClientChatReceivedEvent<'_>) -> Flow {
+        // An SVC 2.6.x server said our version 21 is incompatible: ask as 20 now, not in 5 s,
+        // and stay on 20 (see `request_secret`).
+        let incompatible = matches!(&event.message.content, mod_api::text::TextContent::Translatable { key, .. } if key == "message.voicechat.incompatible_version");
+        if event.system && incompatible {
+            with_client(|c| {
+                if c.server_has_voice || c.asked_version != COMPATIBILITY_VERSION {
+                    return;
+                }
+                log::info!("The server only speaks compatibility version 20");
+                c.answered_version = Some(20);
+                let n = c.last_request.map_or(0, |(_, n)| n);
+                request_secret(host, c, n + 1);
+            });
+        }
+        Flow::Continue
     }
 
     fn client_disconnecting(&self, _: &dyn ClientHost, _: &mut ClientDisconnectingEvent) {
