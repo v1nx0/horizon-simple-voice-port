@@ -895,8 +895,22 @@ impl Hooks for VoicechatClientMod {
         }
         let Some(icon) = with_client(|c| nametag_icon(c, event.who.name)) else { return };
         let Some(cam) = host.camera() else { return };
+        // SVC draws only beside a shown name tag: vanilla's shouldShowName and the 64-block
+        // name tag range.
+        // shortcut: team name tag rules and see-friendly-invisibles aren't readable on the client; add when the API has them.
+        let Some(entity) = host.entity(event.player.id) else { return };
+        let spectating = host.local_player().and_then(|p| p.is_spectator(host)).unwrap_or(false);
+        if (entity.is_invisible(host) == Some(true) && !spectating) || entity.is_vehicle(host) == Some(true) {
+            return;
+        }
+        if entity.position(host).is_some_and(|p| (0..3).map(|i| (p[i] - cam.position[i]).powi(2)).sum::<f64>() > 64.0 * 64.0) {
+            return;
+        }
+        // The name tag sits half a block over the entity's current height (crouching, swimming,
+        // scale and babies included).
+        let height = entity.dimensions(host).map_or(1.8, |d| d[1]) as f32 + 0.5;
         let Ok(width) = event.draw.text_width(&mod_api::Text::literal(event.who.name)) else { return };
-        let quad = nametag_quad(event.player.body_yaw, cam.yaw, cam.pitch, (width / 2.0).floor() + 2.0);
+        let quad = nametag_quad(event.player.body_yaw, cam.yaw, cam.pitch, (width / 2.0).floor() + 2.0, height);
         event.draw.quad(&format!("voicechat_client:entity/nametag/{icon}"), quad, [0.0, 0.0, 16.0, 16.0], 0xFFFFFF);
     }
 
@@ -1017,7 +1031,7 @@ fn nametag_icon(c: &Client, name: &str) -> Option<&'static str> {
 /// The icon's corners in the player's render frame (feet, +z the way the body faces, +x its
 /// left, +y up): 10 name-tag pixels square, `offset` pixels right of the name's centre, as SVC
 /// places it 0.5 above the name tag's attachment (a standing player's 1.8), facing the camera.
-fn nametag_quad(body_yaw: f32, cam_yaw: f32, cam_pitch: f32, offset: f32) -> [[f32; 3]; 4] {
+fn nametag_quad(body_yaw: f32, cam_yaw: f32, cam_pitch: f32, offset: f32, height: f32) -> [[f32; 3]; 4] {
     const PX: f32 = 0.025;
     let (by, cy, cp) = (body_yaw.to_radians(), cam_yaw.to_radians(), cam_pitch.to_radians());
     let right = [-cy.cos(), 0.0, -cy.sin()];
@@ -1028,7 +1042,7 @@ fn nametag_quad(body_yaw: f32, cam_yaw: f32, cam_pitch: f32, offset: f32) -> [[f
     let at = |x: f32, y: f32| {
         let w = [0, 1, 2].map(|i| (right[i] * x - up[i] * y) * PX);
         let b = body(w);
-        [b[0], b[1] + 2.3, b[2]]
+        [b[0], b[1] + height, b[2]]
     };
     let (x0, x1, y0, y1) = (offset, offset + 10.0, 0.25, 10.25);
     [at(x0, y0), at(x0, y1), at(x1, y1), at(x1, y0)]
@@ -1039,11 +1053,11 @@ mod nametag_tests {
     #[test]
     fn icon_faces_the_camera_right_of_the_name() {
         // Camera and body both facing south (+z): screen right is world -x, which is the body's -x.
-        let q = super::nametag_quad(0.0, 0.0, 0.0, 10.0);
+        let q = super::nametag_quad(0.0, 0.0, 0.0, 10.0, 2.3);
         assert!((q[0][0] + 0.25).abs() < 1e-5 && q[2][0] < q[0][0]);
         assert!(q[0][1] > q[1][1] && (q[0][1] - 2.29375).abs() < 1e-4);
         // Body turned to face west (90): world -x is the body's forward, +z.
-        let q = super::nametag_quad(90.0, 0.0, 0.0, 10.0);
+        let q = super::nametag_quad(90.0, 0.0, 0.0, 10.0, 2.3);
         assert!((q[0][2] - 0.25).abs() < 1e-5 && q[0][0].abs() < 1e-5);
     }
 }
