@@ -241,14 +241,9 @@ impl Session {
                 return false;
             }
             let src = match sp.at {
-                Where::Player(p) => match player_at(p) {
-                    Some(at) => Some(at),
-                    // SVC's AudioChannel drops a player's audio when their entity isn't loaded.
-                    None => {
-                        mixer.set_gain(*id, [0.0; 2]);
-                        return true;
-                    }
-                },
+                // SVC drops audio from a player it can't find, but our lookup misses players
+                // that are there (Donut SMP), so play them unpanned instead.
+                Where::Player(p) => player_at(p),
                 Where::At(p) => Some(p),
                 Where::Group => None,
             };
