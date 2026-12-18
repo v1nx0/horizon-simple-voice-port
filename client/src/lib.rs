@@ -2,6 +2,7 @@ pub mod agc;
 pub mod audio;
 pub mod config;
 pub mod props;
+pub mod mp3;
 pub mod proto;
 pub mod record;
 pub mod screen;

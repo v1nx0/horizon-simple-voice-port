@@ -59,7 +59,7 @@ struct Client {
 impl Client {
     /// SVC's `ClientVoicechat.setRecording`, flipped.
     fn toggle_recording(&mut self, host: &mut dyn ClientHost) {
-        let destination = self.config(host).recording_destination.clone();
+        let (destination, quality) = { let c = self.config(host); (c.recording_destination.clone(), c.recording_quality as u8) };
         let Some(s) = &self.session else { return };
         let mut slot = s.shared.recorder.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(r) = slot.take() {
@@ -72,7 +72,7 @@ impl Client {
             drop(slot);
             overlay(host, "message.voicechat.recording_disabled");
         } else {
-            match crate::record::Recorder::start(&host.instance_dir(), &destination) {
+            match crate::record::Recorder::start(&host.instance_dir(), &destination, quality) {
                 Ok(r) => {
                     *slot = Some(r);
                     drop(slot);

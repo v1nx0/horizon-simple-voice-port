@@ -2,7 +2,7 @@
 //! between sentences so every file shares the session's timeline.
 
 use crate::audio::RATE;
-use rusty_mp3::{Mp3Encoder, Mp3EncoderConfig};
+use crate::mp3::{Mp3Encoder, Mp3EncoderConfig};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
@@ -32,7 +32,8 @@ pub struct Recorder {
 
 impl Recorder {
     /// SVC's `AudioRecorder.create`: `<destination or instance>/voicechat_recordings/<time>`.
-    pub fn start(instance: &Path, destination: &str) -> std::io::Result<Self> {
+    /// `quality` is SVC's `recording_quality`, LAME's `-q`: 0 best, 9 fastest.
+    pub fn start(instance: &Path, destination: &str, quality: u8) -> std::io::Result<Self> {
         let base = if destination.trim().is_empty() { instance.join("voicechat_recordings") } else { PathBuf::from(destination.trim()) };
         let dir = base.join(folder_name(SystemTime::now()));
         std::fs::create_dir_all(&dir)?;
@@ -40,7 +41,7 @@ impl Recorder {
         let names: Arc<Mutex<HashMap<Uuid, String>>> = Arc::default();
         let players: Arc<AtomicUsize> = Arc::default();
         let (d, n, p) = (dir.clone(), names.clone(), players.clone());
-        std::thread::Builder::new().name("AudioRecorderThread".into()).spawn(move || write_session(rx, &d, &n, &p))?;
+        std::thread::Builder::new().name("AudioRecorderThread".into()).spawn(move || write_session(rx, &d, &n, &p, quality))?;
         Ok(Self { dir, start: Instant::now(), tx, names, players })
     }
 
@@ -88,7 +89,7 @@ struct Track {
     pos: u64,
 }
 
-fn write_session(rx: Receiver<Msg>, dir: &Path, names: &Mutex<HashMap<Uuid, String>>, players: &AtomicUsize) {
+fn write_session(rx: Receiver<Msg>, dir: &Path, names: &Mutex<HashMap<Uuid, String>>, players: &AtomicUsize, quality: u8) {
     let mut tracks: HashMap<Uuid, Track> = HashMap::new();
     let mut error = None;
     let done = loop {
@@ -97,7 +98,7 @@ fn write_session(rx: Receiver<Msg>, dir: &Path, names: &Mutex<HashMap<Uuid, Stri
                 if error.is_some() {
                     continue;
                 }
-                if let Err(e) = append(&mut tracks, dir, names, id, at, &data) {
+                if let Err(e) = append(&mut tracks, dir, names, id, at, &data, quality) {
                     log::error!("Failed to record audio: {e}");
                     error = Some(e);
                 }
@@ -124,11 +125,11 @@ fn write_session(rx: Receiver<Msg>, dir: &Path, names: &Mutex<HashMap<Uuid, Stri
     }
 }
 
-fn append(tracks: &mut HashMap<Uuid, Track>, dir: &Path, names: &Mutex<HashMap<Uuid, String>>, id: Uuid, at: std::time::Duration, data: &[f32]) -> Result<(), String> {
+fn append(tracks: &mut HashMap<Uuid, Track>, dir: &Path, names: &Mutex<HashMap<Uuid, String>>, id: Uuid, at: std::time::Duration, data: &[f32], quality: u8) -> Result<(), String> {
     if !tracks.contains_key(&id) {
         let name = names.lock().unwrap_or_else(|e| e.into_inner()).get(&id).filter(|n| !n.trim().is_empty()).cloned().unwrap_or_else(|| format!("system-{id}"));
         let file = File::create_new(dir.join(format!("{}.mp3", file_name(&name)))).map_err(|e| e.to_string())?;
-        let enc = Mp3Encoder::new(Mp3EncoderConfig { bitrate_kbps: BITRATE, vbr_quality: None });
+        let enc = Mp3Encoder::new(Mp3EncoderConfig { bitrate_kbps: BITRATE, vbr_quality: None, effort: quality });
         tracks.insert(id, Track { enc, file, pos: 0 });
     }
     let t = tracks.get_mut(&id).expect("inserted above");
@@ -193,7 +194,7 @@ mod tests {
         assert_eq!(file_name("Steve.Jr/ä"), "Steve_Jr__");
         assert_eq!(folder_name(UNIX_EPOCH + std::time::Duration::from_millis(1_766_059_445_123)), "2025-12-18-12-04-05-123");
         let dir = std::env::temp_dir().join(format!("vc-rec-{}", std::process::id()));
-        let r = Recorder::start(&dir, "").unwrap();
+        let r = Recorder::start(&dir, "", 2).unwrap();
         let id = Uuid::from_u128(7);
         r.names.lock().unwrap().insert(id, "Alex".into());
         let tone: Vec<f32> = (0..960).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
@@ -207,5 +208,39 @@ mod tests {
         assert_eq!((mp3[0], mp3[1] & 0xE0), (0xFF, 0xE0));
         assert!(mp3.len() > 12_000, "{}", mp3.len());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// LAME's `-q` here: the full search (2) codes closer to the input than no shaping (9).
+    #[test]
+    fn quality_setting_changes_the_coding() {
+        let pcm: Vec<f32> = (0..48_000 * 2 * 2).map(|i| {
+            let t = (i / 2) as f32 / 48_000.0;
+            0.3 * (t * 440.0 * 6.283).sin() + 0.2 * (t * 3170.0 * 6.283).sin() + 0.1 * (t * 9100.0 * 6.283).sin()
+        }).collect();
+        let error = |q: u8| {
+            let mut enc = Mp3Encoder::new(Mp3EncoderConfig { bitrate_kbps: 128, vbr_quality: None, effort: q });
+            enc.push_pcm_f32(&pcm, 2, RATE).unwrap();
+            enc.finish();
+            let mut mp3 = Vec::new();
+            while let Ok(p) = enc.next_packet() {
+                mp3.extend(p);
+            }
+            let mut dec = crate::mp3::Mp3Decoder::new();
+            dec.push(&mp3);
+            let mut out = Vec::new();
+            while let Ok(f) = dec.next_frame() {
+                out.extend(f.samples);
+            }
+            assert!(out.len() >= pcm.len(), "decoded {} of {}", out.len(), pcm.len());
+            // Mean squared error against the input at the best alignment (codec delay).
+            let mse = (0..2400)
+                .map(|lag| (24_000..72_000).map(|i| (out[(i + lag) * 2] - pcm[i * 2]).powi(2)).sum::<f32>() / 48_000.0)
+                .fold(f32::MAX, f32::min);
+            (mp3, mse)
+        };
+        let (best, best_err) = error(2);
+        let (fast, fast_err) = error(9);
+        assert_ne!(best, fast, "quality must change the coded frames");
+        assert!(best_err < fast_err, "q2 {best_err} vs q9 {fast_err}");
     }
 }
