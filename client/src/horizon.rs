@@ -7,7 +7,7 @@ use crate::screen::{Ctx, Page, Pending, Ui};
 use crate::proto::{COMPATIBILITY_VERSION, ClientGroup, FromServer, InitData, PlayerState, ToServer, VolumeCategory, channel, split_host_port};
 use crate::voice::{MicSettings, MicTest, Session};
 use mod_api::{
-    ClientDisconnectingEvent, ClientHost, CommandEvent, ClientModifiers, ClientPacketEvent, ClientTickPreEvent, Flow, Hooks, Identifier, KeyConflictContext,
+    ClientDisconnectingEvent, ClientHost, CommandEvent, ClientModifiers, ClientPacketEvent, ClientTickPreEvent, Flow, Hooks, MouseButtonPreEvent, Identifier, KeyConflictContext,
     KeyRegistration, Registrar, RegistrationContext, RenderGuiPostEvent, RenderPlayerPostEvent, ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent,
     ScreenCharTypedPreEvent, ScreenMouseButtonReleasedPreEvent, ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent,
     ScreenRenderPostEvent, ServerboundPlayPacket,
@@ -241,13 +241,21 @@ fn send_raw(host: &mut dyn ClientHost, channel: &str, data: &[u8]) {
 
 /// SVC's PTTKeyHandler: the bound key's raw state, so push to talk works with a screen open
 /// (the inventory, the settings' mic test).
-// shortcut: a mouse-button binding uses the mapping's state (no raw mouse read in the API), so it stops while a screen is open; switch when Horizon exposes mouse buttons.
 fn held(host: &dyn ClientHost, id: &str) -> bool {
     match host.mod_key(MOD_ID, id) {
         Some((key, _)) if key.starts_with("key.keyboard.") => key != "key.keyboard.unknown" && host.is_key_down(&key),
+        // `key.mouse.5` is GLFW button 4: its raw state from `mouse_button_pre`, which sees
+        // presses over the inventory and other screens too.
+        Some((key, _)) if key.starts_with("key.mouse.") => {
+            let button = key["key.mouse.".len()..].parse::<u32>().ok().and_then(|n| n.checked_sub(1)).filter(|b| *b < 32);
+            button.is_some_and(|b| MOUSE_DOWN.load(Relaxed) & (1 << b) != 0) || host.is_down(MOD_ID, id)
+        }
         _ => host.is_down(MOD_ID, id),
     }
 }
+
+/// The mouse buttons held now, one bit per GLFW button.
+static MOUSE_DOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Shows a folder in the system's file manager.
 fn open_folder(dir: &std::path::Path) {
@@ -427,6 +435,17 @@ impl Hooks for VoicechatClientMod {
             open_folder(&dir);
         }
         Flow::Cancel
+    }
+
+    fn mouse_button_pre(&self, _: &mut dyn ClientHost, event: &mut MouseButtonPreEvent) -> Flow {
+        if let Ok(b @ 0..32) = u32::try_from(event.button) {
+            if event.pressed {
+                MOUSE_DOWN.fetch_or(1 << b, Relaxed);
+            } else {
+                MOUSE_DOWN.fetch_and(!(1 << b), Relaxed);
+            }
+        }
+        Flow::Continue
     }
 
     fn client_packet(&self, host: &mut dyn ClientHost, event: &mut ClientPacketEvent<'_>) {
