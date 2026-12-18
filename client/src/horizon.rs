@@ -219,6 +219,8 @@ fn start_mic_test(c: &mut Client) -> Option<(MicTest, Audio)> {
 /// A raw plugin-channel message, as a vanilla `custom_payload` packet: SVC's channels are plain
 /// plugin channels on any server (Paper, Fabric or Horizon), not Horizon-negotiated payloads.
 const SECRET_TRIES: u8 = 6;
+/// Channel announcements this soon after a secret request belong to the same server.
+const SWITCH_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 const SECRET_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Tells the server which channels we listen on (as Fabric and Paper clients do), then asks for the secret.
@@ -454,6 +456,15 @@ impl Hooks for VoicechatClientMod {
             let names = String::from_utf8_lossy(&p.data);
             let voice: Vec<&str> = names.split('\0').filter(|n| n.starts_with("voicechat:")).collect();
             log::info!("The server listens on {} voice chat channels{}", voice.len(), if voice.is_empty() { "" } else { ": it has voice chat" });
+            // A proxy (Velocity, BungeeCord) moved us to another game server: it announces its
+            // channels again, and its voice server doesn't know our old secret. Start over, as
+            // SVC does when Fabric's join event fires after the switch.
+            with_client(|c| {
+                if c.server_has_voice && c.last_request.is_some_and(|(at, _)| at.elapsed() >= SWITCH_GRACE) {
+                    log::info!("Moved to another server behind the proxy: asking for voice chat again");
+                    c.reset();
+                }
+            });
         }
         if p.channel == channel::SECRET {
             return on_secret(host, &p.data);
