@@ -230,6 +230,14 @@ fn held(host: &dyn ClientHost, id: &str) -> bool {
     }
 }
 
+/// Shows a folder in the system's file manager.
+fn open_folder(dir: &std::path::Path) {
+    let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    if let Err(e) = std::process::Command::new(opener).arg(dir).spawn() {
+        log::warn!("Can't open {}: {e}", dir.display());
+    }
+}
+
 const OPEN_RECORDING: &str = "voicechat_open_recording";
 
 /// A message over the hotbar, as SVC's `sendOverlayMessage`.
@@ -366,10 +374,7 @@ impl Hooks for VoicechatClientMod {
     fn command(&self, _: &mut dyn ClientHost, event: &mut CommandEvent<'_>) -> Flow {
         let Some(index) = event.command.strip_prefix(OPEN_RECORDING).and_then(|i| i.trim().parse::<usize>().ok()) else { return Flow::Continue };
         if let Some(dir) = with_client(|c| c.recordings.get(index).cloned()) {
-            let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-            if let Err(e) = std::process::Command::new(opener).arg(&dir).spawn() {
-                log::warn!("Can't open {}: {e}", dir.display());
-            }
+            open_folder(&dir);
         }
         Flow::Cancel
     }
@@ -599,6 +604,13 @@ impl Hooks for VoicechatClientMod {
                         Pending::FinishOnboarding(open_menu) => finish = Some(open_menu),
                         Pending::TestSpeaker => test_speaker = true,
                         Pending::ToggleRecording => toggle_recording = true,
+                        Pending::OpenFolder(folder) => {
+                            let dir = if folder.is_empty() { host.instance_dir().join("voicechat_recordings") } else { std::path::PathBuf::from(folder) };
+                            match std::fs::create_dir_all(&dir) {
+                                Ok(()) => open_folder(&dir),
+                                Err(e) => log::warn!("Can't create {}: {e}", dir.display()),
+                            }
+                        }
                     }
                 }
                 if host.mod_screen() != Some(MOD_ID) {

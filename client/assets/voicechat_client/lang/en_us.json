@@ -143,5 +143,8 @@
   "message.voicechat.open_folder": "Open folder",
   "message.voicechat.storage_size": "About %s on disk so far.",
   "message.voicechat.recording.disabled": "Click to start recording.",
-  "message.voicechat.recording.enabled": "Click to stop recording."
+  "message.voicechat.recording.enabled": "Click to stop recording.",
+  "cloth_config.voicechat.config.recording_destination": "Recording destination",
+  "message.voicechat.default_folder": "Default",
+  "message.voicechat.recording_folder.hint": "Type or paste a folder path."
 }

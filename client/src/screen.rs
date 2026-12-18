@@ -49,6 +49,8 @@ pub enum Page {
     Volumes { players: bool },
     /// SVC's first-run setup, one screen per step.
     Onboarding(Step),
+    /// Where recordings are saved (SVC's `recording_destination`, from its config screen).
+    RecordingFolder,
 }
 
 /// SVC's onboarding screens.
@@ -93,7 +95,7 @@ impl Page {
     fn parent(self) -> Option<Page> {
         match self {
             Page::Main => None,
-            Page::Devices { .. } => Some(Page::Settings),
+            Page::Devices { .. } | Page::RecordingFolder => Some(Page::Settings),
             Page::CreateGroup | Page::Password(_) => Some(Page::JoinGroup),
             Page::Settings | Page::JoinGroup | Page::Group | Page::Volumes { .. } => Some(Page::Main),
             Page::Onboarding(_) => None,
@@ -146,6 +148,9 @@ enum Act {
     Denoiser,
     Agc,
     Record,
+    RecordingFolder,
+    OpenFolder,
+    DefaultFolder,
     Vad,
     /// Pick push to talk or voice activation, then its screen.
     Choose(Activation),
@@ -174,6 +179,8 @@ pub enum Pending {
     TestSpeaker,
     /// SVC's `toggleRecording`.
     ToggleRecording,
+    /// Open this recording folder (empty: the default one) in the file manager.
+    OpenFolder(String),
 }
 
 enum Kind {
@@ -293,6 +300,8 @@ pub struct Ui {
     name_field: Option<WidgetId>,
     password_field: Option<WidgetId>,
     group_type: GroupType,
+    /// The folder the recording folder page starts with.
+    recording_destination: String,
     /// The device picker's list, read when it opened.
     devices: Vec<String>,
     pub pending: Vec<Pending>,
@@ -477,6 +486,7 @@ impl Ui {
             name_field: None,
             password_field: None,
             group_type: GroupType::Normal,
+            recording_destination: String::new(),
             devices: Vec::new(),
             pending: Vec::new(),
         };
@@ -503,6 +513,11 @@ impl Ui {
             }
             Page::Password(_) => {
                 self.password_field = Some(self.fields.add_text_field(TextField::new([0.0; 4], MAX_GROUP_PASSWORD_LENGTH)));
+            }
+            Page::RecordingFolder => {
+                let mut field = TextField::new([0.0; 4], 1024);
+                field.set_value(&self.recording_destination);
+                self.name_field = Some(self.fields.add_text_field(field));
             }
             Page::Devices { mic } => self.devices = crate::audio::device_names(mic),
             Page::Onboarding(s @ (Step::Speaker | Step::Mic)) => self.devices = crate::audio::device_names(s == Step::Mic),
@@ -549,7 +564,8 @@ impl Ui {
         }
         let size = match self.page {
             Page::Main => [195.0, 76.0],
-            Page::Settings => [248.0, 219.0],
+            Page::Settings => [248.0, 240.0],
+            Page::RecordingFolder => [248.0, 100.0],
             Page::CreateGroup => [195.0, 124.0],
             _ => [195.0, 74.0],
         };
@@ -575,6 +591,7 @@ impl Ui {
         let at = |y: f32| [o[0] + 7.0, o[1] + y, w - 14.0, 14.0];
         let (name_rect, password_rect) = match self.page {
             Page::CreateGroup => (at(30.0), at(56.0)),
+            Page::RecordingFolder => (at(30.0), [0.0; 4]),
             _ => ([0.0; 4], at(30.0)),
         };
         let search_rect = [o[0] + 28.0, o[1] + HEADER + 6.0, 196.0, 16.0];
@@ -812,6 +829,7 @@ impl Ui {
                 let half = width / 2.0 - 1.0;
                 out.push(w([x, row(7.0), half, 20.0], Kind::Button(tr(host, "message.voicechat.select_microphone", &[])), Act::Devices(true), true, None));
                 out.push(w([l + 248.0 / 2.0 + 1.0, row(7.0), half, 20.0], Kind::Button(tr(host, "message.voicechat.select_speaker", &[])), Act::Devices(false), true, None));
+                out.push(w([x, row(8.0), width, 20.0], Kind::Button(tr(host, "cloth_config.voicechat.config.recording_destination", &[])), Act::RecordingFolder, true, None));
                 out
             }
             Page::JoinGroup => vec![w([l + 7.0, t + ys - 27.0, xs - 14.0, 20.0], Kind::Button(tr(host, "message.voicechat.create_group_button", &[])), Act::OpenCreate, true, None)],
@@ -845,6 +863,14 @@ impl Ui {
                         Some(tr(host, &format!("{}.description", type_key(self.group_type)), &[])),
                     ),
                     w([l + 6.0, t + ys - 27.0, xs - 12.0, 20.0], Kind::Button(tr(host, "message.voicechat.create", &[])), Act::Create, named, None),
+                ]
+            }
+            Page::RecordingFolder => {
+                let (y, half) = (t + ys - 27.0, (xs - 14.0) / 3.0 - 2.0);
+                vec![
+                    w([l + 7.0, y, half, 20.0], Kind::Button(tr(host, "message.voicechat.open_folder", &[])), Act::OpenFolder, true, None),
+                    w([l + 7.0 + half + 3.0, y, half, 20.0], Kind::Button(tr(host, "message.voicechat.default_folder", &[])), Act::DefaultFolder, !self.field_value(self.name_field).is_empty(), None),
+                    w([l + 7.0 + 2.0 * (half + 3.0), y, half, 20.0], Kind::Button(tr(host, "gui.done", &[])), Act::Back, true, None),
                 ]
             }
             Page::Password(_) => {
@@ -923,6 +949,7 @@ impl Ui {
             let bg = match self.page {
                 Page::Main => "voice_chat",
                 Page::Settings => "voice_chat_settings",
+                Page::RecordingFolder => "recording_folder",
                 Page::CreateGroup => "create_group",
                 _ => "enter_password",
             };
@@ -973,6 +1000,17 @@ impl Ui {
                 draw.text(&tr(host, "message.voicechat.password", &[]), [o[0] + 8.0, o[1] + 21.0], FONT_COLOR, false);
             }
             Page::Onboarding(step) => self.draw_onboarding(draw, host, &*c.cfg, step),
+            Page::RecordingFolder => {
+                centred(draw, &tr(host, "cloth_config.voicechat.config.recording_destination", &[]), 7.0);
+                draw.text(&tr(host, "message.voicechat.recording_folder.hint", &[]), [o[0] + 8.0, o[1] + 50.0], FONT_COLOR, false);
+                if self.field_value(self.name_field).is_empty() && self.fields.focused() != self.name_field {
+                    let mut style = TextStyle::default();
+                    style.color = Some("gray".into());
+                    style.italic = Some(true);
+                    let hint = Text::literal(tr(host, "message.voicechat.default_folder", &[]) + ": voicechat_recordings").with_style(style);
+                    let _ = draw.gui_paint(&[GuiDraw::Text { text: hint, x: (o[0] + 11.0) as i32, y: (o[1] + 33.0) as i32, color: WHITE, shadow: false }]);
+                }
+            }
         }
         let _ = self.fields.draw(draw, host, mouse);
         let mut tooltip: Vec<Text> = Vec::new();
@@ -1390,7 +1428,25 @@ impl Ui {
                 }
                 self.open(Page::Devices { mic });
             }
+            Act::RecordingFolder => {
+                self.recording_destination = cfg.recording_destination.clone();
+                self.open(Page::RecordingFolder);
+            }
+            Act::OpenFolder => self.pending.push(Pending::OpenFolder(self.field_value(self.name_field).trim().to_owned())),
+            Act::DefaultFolder => {
+                if let Some(f) = self.name_field.and_then(|id| self.fields.text_field_mut(id)) {
+                    f.set_value("");
+                }
+            }
             Act::Back => match self.page {
+                Page::RecordingFolder => {
+                    let folder = self.field_value(self.name_field).trim().to_owned();
+                    if folder != cfg.recording_destination {
+                        cfg.save("recording_destination", &folder);
+                        cfg.recording_destination = folder;
+                    }
+                    self.open(Page::Settings);
+                }
                 Page::Onboarding(step) => match step.previous(cfg.activation) {
                     Some(prev) => self.open(Page::Onboarding(prev)),
                     None => self.pending.push(Pending::Close),
