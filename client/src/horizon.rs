@@ -357,6 +357,23 @@ fn hex(data: &[u8]) -> String {
     format!("{} bytes {shown}", data.len())
 }
 
+/// SVC's OnboardingManager: once the server turns out to have voice chat, point at the menu
+/// key until set up.
+fn set_up_hint(host: &mut dyn ClientHost) {
+    let key = host.mod_key(MOD_ID, "voice_chat").map_or_else(|| "key.keyboard.unknown".to_owned(), |k| k.0);
+    let name = host.translate(&key).unwrap_or_else(|| key.rsplit('.').next().unwrap_or(&key).to_uppercase());
+    let mut style = mod_api::text::TextStyle::default();
+    style.bold = Some(true);
+    style.underlined = Some(true);
+    let template = crate::screen::tr(host, "message.voicechat.set_up", &[]);
+    let (before, after) = template.split_once("%s").unwrap_or((&template, ""));
+    let line = crate::screen::coloured("[Voice Chat]", "green")
+        .append(mod_api::Text::literal(format!(" {before}")))
+        .append(mod_api::Text::literal(name).with_style(style))
+        .append(mod_api::Text::literal(after));
+    let _ = host.chat_line(line);
+}
+
 fn on_secret(host: &mut dyn ClientHost, data: &[u8]) {
     let Ok(init) = InitData::decode(data) else { return log::warn!("Unreadable voice chat secret packet: {}", hex(data)) };
     log::info!("Got the voice chat secret: voice server port {}{}", init.server_port, if init.legacy { " (protocol 20)" } else { "" });
@@ -371,7 +388,9 @@ fn on_secret(host: &mut dyn ClientHost, data: &[u8]) {
         c.joined_at.get_or_insert_with(std::time::Instant::now);
         c.own = Some(init.player_uuid);
         c.groups_enabled = init.groups_enabled;
-        c.config(host);
+        if !c.config(host).onboarding_finished {
+            set_up_hint(host);
+        }
         let Some(mic) = c.mic_settings() else { return };
         let addr = match (voice_host.as_str(), port).to_socket_addrs().map(|mut a| a.next()) {
             Ok(Some(a)) => a,
@@ -407,7 +426,7 @@ fn icon(c: &Client) -> Option<&'static str> {
         Some(_) if force_muted => "microphone_forced_off",
         Some(_) if cfg.muted => "microphone_off",
         Some(s) if s.shared.talking.load(Relaxed) => {
-            if s.shared.whisper.load(Relaxed) { "whisper" } else { "microphone" }
+            if s.shared.whispering.load(Relaxed) { "whisper" } else { "microphone" }
         }
         Some(_) => return None,
     })
@@ -526,10 +545,8 @@ impl Hooks for VoicechatClientMod {
                     cfg.remember_name(s.uuid, &s.name, false);
                 }
                 cfg.save_names();
+                // SVC applies forced mute and deafen from a single state, not the full list.
                 c.states = all.into_iter().map(|s| (s.uuid, s)).collect();
-                if c.apply_forced_state(host) {
-                    c.state_sent = false;
-                }
                 None
             }
             FromServer::AddCategory(cat) => {
@@ -603,21 +620,6 @@ impl Hooks for VoicechatClientMod {
                 c.joined_at = (!integrated).then(std::time::Instant::now);
                 if c.config(host).mute_on_join {
                     c.config(host).set_muted(true);
-                }
-                // SVC's OnboardingManager.onJoinWorld: point at the menu key until set up.
-                if !c.config(host).onboarding_finished {
-                    let key = host.mod_key(MOD_ID, "voice_chat").map_or_else(|| "key.keyboard.unknown".to_owned(), |k| k.0);
-                    let name = host.translate(&key).unwrap_or_else(|| key.rsplit('.').next().unwrap_or(&key).to_uppercase());
-                    let mut style = mod_api::text::TextStyle::default();
-                    style.bold = Some(true);
-                    style.underlined = Some(true);
-                    let template = crate::screen::tr(host, "message.voicechat.set_up", &[]);
-                    let (before, after) = template.split_once("%s").unwrap_or((&template, ""));
-                    let line = crate::screen::coloured("[Voice Chat]", "green")
-                        .append(mod_api::Text::literal(format!(" {before}")))
-                        .append(mod_api::Text::literal(name).with_style(style))
-                        .append(mod_api::Text::literal(after));
-                    let _ = host.chat_line(line);
                 }
                 request_secret(host, c, 1);
             } else if let Some((_, n)) = c.last_request.filter(|(at, n)| !c.server_has_voice && *n < SECRET_TRIES && at.elapsed() >= SECRET_RETRY) {

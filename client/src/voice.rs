@@ -66,6 +66,8 @@ pub struct Shared {
     pub whisper: AtomicBool,
     /// The microphone is sending right now (the HUD's talking icon).
     pub talking: AtomicBool,
+    /// What's being sent is a whisper, held through the release delay (the HUD's whisper icon).
+    pub whispering: AtomicBool,
     /// The last microphone frame's level, 0 to 1 on SVC's dB scale (`f32` bits): the settings meter.
     pub level: AtomicU32,
     /// Play the microphone back instead of sending it (the settings' mic test).
@@ -86,6 +88,7 @@ impl Shared {
             ptt: AtomicBool::new(false),
             whisper: AtomicBool::new(false),
             talking: AtomicBool::new(false),
+            whispering: AtomicBool::new(false),
             level: AtomicU32::new(0),
             mic_test: AtomicBool::new(false),
             last_keep_alive: AtomicU64::new(0),
@@ -101,6 +104,8 @@ impl Shared {
     fn transmits(&self, m: &MicSettings, frame: &[f32], speech: f32, testing: bool, hold: &mut i32) -> bool {
         let (active, delay) = match m.activation {
             Activation::Ptt => (testing || self.ptt.load(Relaxed) || self.whisper.load(Relaxed), m.ptt_deactivation_delay),
+            // SVC's whisper activator: the whisper key sends in voice activation too.
+            Activation::Voice if self.whisper.load(Relaxed) => (true, m.ptt_deactivation_delay),
             // SVC's VoiceMicrophoneProcessor: RNNoise's speech probability, or the level threshold.
             Activation::Voice if m.vad => (speech >= 0.5, m.voice_deactivation_delay),
             Activation::Voice => (level_db(frame) >= m.threshold_db, m.voice_deactivation_delay),
@@ -236,11 +241,18 @@ impl Session {
                 return false;
             }
             let src = match sp.at {
-                Where::Player(p) => player_at(p),
+                Where::Player(p) => match player_at(p) {
+                    Some(at) => Some(at),
+                    // SVC's AudioChannel drops a player's audio when their entity isn't loaded.
+                    None => {
+                        mixer.set_gain(*id, [0.0; 2]);
+                        return true;
+                    }
+                },
                 Where::At(p) => Some(p),
                 Where::Group => None,
             };
-            // A player out of view (or a group) plays unpanned at full volume.
+            // A group voice plays unpanned at full volume.
             let g = src.map_or([1.0; 2], |p| spatial_gain(listener, yaw, p, sp.distance, pan));
             let v = volume * channel_volume(*id, sp.category.as_deref());
             mixer.set_gain(*id, g.map(|g| g * v));
@@ -396,18 +408,13 @@ impl Handle {
             }
         };
         (sp.at, sp.distance, sp.heard, sp.category, sp.whispering) = (at, distance, Instant::now(), category, whispering);
-        // An empty packet ends a sentence: the next one starts a fresh stream.
-        if data.is_empty() {
-            if let Ok(d) = OpusDecoder::new(RATE as i32, 1) {
-                sp.decoder = d;
-            }
-            sp.last_seq = -1;
-            sp.early.clear();
-            return;
-        }
         let mut mixer = self.mixer.lock().unwrap_or_else(|e| e.into_inner());
         mixer.start_frames = mic.output_buffer.max(1);
-        for (seq, data) in reorder(&mut sp.early, &mut sp.last_seq, seq, data, mic.packet_threshold) {
+        // An empty packet ends a sentence: what still waits for a missing packet plays first
+        // (SVC's AudioPacketBuffer flush), then the next packet starts a fresh stream.
+        let end = data.is_empty();
+        let packets = if end { std::mem::take(&mut sp.early).into_iter().collect() } else { reorder(&mut sp.early, &mut sp.last_seq, seq, data, mic.packet_threshold) };
+        for (seq, data) in packets {
             let mut pcm = vec![0f32; FRAME];
             if data.is_empty() {
                 // A lost frame, given up on: conceal it.
@@ -425,6 +432,12 @@ impl Handle {
                 }
                 Err(e) => log::debug!("Undecodable voice packet {seq}: {e:?}"),
             }
+        }
+        if end {
+            if let Ok(d) = OpusDecoder::new(RATE as i32, 1) {
+                sp.decoder = d;
+            }
+            sp.last_seq = -1;
         }
     }
 
@@ -445,6 +458,7 @@ impl Handle {
         let mut seq: i64 = 0;
         let mut hold = 0;
         let mut sending = false;
+        let mut whisper_latch = false;
         let stop = |sending: &mut bool, encoder: &mut OpusEncoder, seq: &mut i64| {
             if std::mem::take(sending) {
                 self.send(&VoicePacket::Mic { data: Vec::new(), sequence_number: *seq, whispering: false });
@@ -454,6 +468,7 @@ impl Handle {
                 }
             }
             sh.talking.store(false, Relaxed);
+            sh.whispering.store(false, Relaxed);
         };
         let mut denoiser = Denoiser::new();
         let mut agc = Agc::new(FRAME, RATE);
@@ -485,11 +500,21 @@ impl Handle {
                 stop(&mut sending, &mut encoder, &mut seq);
                 continue;
             }
-            let whisper = sh.whisper.load(Relaxed);
+            // SVC latches the whisper through the release delay; a plain push to talk ends it.
+            let key_whisper = sh.whisper.load(Relaxed);
+            if key_whisper {
+                whisper_latch = true;
+            } else if sh.ptt.load(Relaxed) {
+                whisper_latch = false;
+            }
             if !sh.transmits(&m, &frame, speech, false, &mut hold) {
+                whisper_latch = false;
+                sh.whispering.store(false, Relaxed);
                 stop(&mut sending, &mut encoder, &mut seq);
                 continue;
             }
+            let whisper = whisper_latch;
+            sh.whispering.store(whisper, Relaxed);
             match encoder.encode(&frame, FRAME, &mut out) {
                 Ok(n) => {
                     if !sending {
@@ -533,7 +558,8 @@ impl MicTest {
                 let Ok(frame) = rx.recv_timeout(Duration::from_millis(100)) else { continue };
                 let m = *sh.mic.lock().unwrap_or_else(|e| e.into_inner());
                 let (frame, speech) = if m.needs_rnnoise() { denoiser.process(frame, m.denoise) } else { (frame, 0.0) };
-                let frame = m.gain(&mut agc, frame, speech, sh.ptt.load(Relaxed));
+                // SVC's PTT processor counts the mic test as transmitting for the gain.
+                let frame = m.gain(&mut agc, frame, speech, true);
                 sh.level.store((((level_db(&frame) + 127.0) / 127.0) as f32).to_bits(), Relaxed);
                 if sh.transmits(&m, &frame, speech, true, &mut hold) {
                     mx.lock().unwrap_or_else(|e| e.into_inner()).push(Uuid::nil(), &frame);
