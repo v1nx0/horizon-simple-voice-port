@@ -39,6 +39,8 @@ struct Client {
     server_has_voice: bool,
     /// The server speaks protocol 20 (SVC 2.6.x, or a server that treats us as such).
     legacy: bool,
+    /// SVC's debug overlay (Alt + the menu key).
+    debug: bool,
     /// Our muted/disabled state went to the server since connecting.
     state_sent: bool,
     /// The toggle keys' state last tick: a toggle fires once per press, not per auto-repeat.
@@ -281,6 +283,17 @@ fn overlay(host: &mut dyn ClientHost, key: &str) {
 fn overlay_coloured(host: &mut dyn ClientHost, key: &str, colour: &str) {
     let text = crate::screen::tr(&*host, key, &[]);
     let _ = host.show_action_bar(crate::screen::coloured(text, colour));
+}
+
+/// SVC's `ChatUtils.sendModErrorMessage`: "[Voice Chat] <red message>", the cause on hover.
+fn chat_error(host: &mut dyn ClientHost, key: &str, detail: &str) {
+    let mut style = mod_api::text::TextStyle::default();
+    style.color = Some("red".into());
+    if !detail.is_empty() {
+        style.hover = Some(mod_api::text::TextHover::Text(Box::new(crate::screen::coloured(detail.to_owned(), "red"))));
+    }
+    let msg = mod_api::Text::literal(crate::screen::tr(&*host, key, &[])).with_style(style);
+    chat(host, crate::screen::coloured("[Voice Chat]", "green").append(mod_api::Text::literal(" ")).append(msg));
 }
 
 /// SVC's `ChatUtils.sendPlayerMessage`: a client-side chat line.
@@ -612,6 +625,9 @@ impl Hooks for VoicechatClientMod {
                 // first request goes out, and the answer never comes: ask again a few times.
                 request_secret(host, c, n + 1);
             }
+            for (key, detail) in std::mem::take(&mut *crate::audio::ERRORS.lock().unwrap_or_else(|e| e.into_inner())) {
+                chat_error(host, key, &detail);
+            }
             let mut changed = false;
             // Clicks also count auto-repeats; a press counts once, a tap shorter than a tick included.
             let keys = ["mute_microphone", "disable_voice_chat", "hide_icons"].map(|id| {
@@ -674,6 +690,11 @@ impl Hooks for VoicechatClientMod {
             // SVC: Ctrl+Alt with the menu key starts the setup again.
             let alt = ["key.keyboard.left.alt", "key.keyboard.right.alt"].iter().any(|k| host.is_key_down(k));
             let ctrl = ["key.keyboard.left.control", "key.keyboard.right.control"].iter().any(|k| host.is_key_down(k));
+            // SVC: Alt alone with the menu key shows or hides the debug overlay.
+            if alt && !ctrl && host.consume_click(MOD_ID, "voice_chat") {
+                while host.consume_click(MOD_ID, "voice_chat") {}
+                c.debug = !c.debug;
+            }
             if alt && ctrl && host.consume_click(MOD_ID, "voice_chat") {
                 while host.consume_click(MOD_ID, "voice_chat") {}
                 let cfg = c.config(host);
@@ -877,8 +898,18 @@ impl Hooks for VoicechatClientMod {
         event.draw.quad(&format!("voicechat_client:entity/nametag/{icon}"), quad, [0.0, 0.0, 16.0, 16.0], 0xFFFFFF);
     }
 
-    fn render_gui_post(&self, _: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
+    fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
         let draw = &mut *event.draw;
+        if let Some(lines) = with_client(|c| c.debug.then(|| debug_lines(host, c))) {
+            // SVC's DebugOverlay.drawRight: right-aligned from y 25, a 1 px grey backing per line.
+            let w = draw.size()[0];
+            for (i, line) in lines.iter().enumerate().filter(|(_, l)| !l.is_empty()) {
+                let tw = draw.text_width(line);
+                let (x, y) = (w - tw - 5.0, 25.0 + i as f32 * 10.0);
+                draw.fill([x - 1.0, y - 1.0, tw + 1.0, 10.0], 0x9050_5050);
+                draw.text(line, [x, y], 0xFFFF_FFFF, false);
+            }
+        }
         let Some((name, pos, scale)) = with_client(|c| {
             let cfg = c.config.as_ref()?;
             if cfg.hide_icons || !cfg.show_hud_icons {
@@ -906,6 +937,42 @@ impl Hooks for VoicechatClientMod {
             draw.fill(dst, colour);
         }
     }
+}
+
+/// SVC's DebugOverlay text; an empty line is a gap.
+fn debug_lines(host: &dyn ClientHost, c: &Client) -> Vec<String> {
+    let key = host.mod_key(MOD_ID, "voice_chat").map_or_else(|| "key.keyboard.unknown".to_owned(), |k| k.0);
+    let key = host.translate(&key).unwrap_or_else(|| key.rsplit('.').next().unwrap_or(&key).to_uppercase());
+    let mut out = vec![format!("Simple Voice Chat {} debug overlay", env!("CARGO_PKG_VERSION")), format!("Press ALT + {key} to toggle"), String::new()];
+    let Some(session) = &c.session else {
+        out.push("Voice chat not running".into());
+        return out;
+    };
+    out.push(format!("UUID: {}", c.own.map_or_else(|| "N/A".into(), |u| u.to_string())));
+    out.push(String::new());
+    out.push(format!("Groups: {}", c.groups.len()));
+    out.push(match c.group.and_then(|g| c.groups.get(&g)) {
+        Some(g) => format!("Group: {} Name: {} Password: {} Persistent: {} Type: {}", &g.id.to_string()[24..], g.name, g.has_password, g.persistent, format!("{:?}", g.kind).to_uppercase()),
+        None => "Group: N/A".into(),
+    });
+    let cfg = c.config.as_ref();
+    out.push(format!(
+        "States: {} Disconnected: {} Disabled: {} Muted: {}",
+        c.states.len(),
+        !session.is_connected(),
+        cfg.is_some_and(|c| c.disabled),
+        cfg.is_some_and(|c| c.muted)
+    ));
+    out.push(String::new());
+    let channels = session.channel_debug();
+    out.push(format!("Audio Channels: {}", channels.len()));
+    for (id, held) in channels.iter().take(4) {
+        out.push(format!("ID: {} Reordering: {held}", &id.to_string()[24..]));
+    }
+    if channels.len() > 4 {
+        out.push(format!("{} more channels", channels.len() - 4));
+    }
+    out
 }
 
 fn flow(handled: Option<bool>) -> Flow {

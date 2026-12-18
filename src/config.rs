@@ -77,7 +77,7 @@ impl ServerConfig {
                 "Below 0: max_voice_distance"),
             e!("allow_pings", true, "Answer ping packets from outside tools that check the voice port"),
             e!("use_natives", true, "Kept for compatibility with the original config; this port loads no native libraries"),
-            e!("threaded_server_support", false, "Kept for compatibility with the original config; Horizon runs the voice server on its own threads either way"),
+            e!("threaded_server_support", true, "Kept for compatibility with the original config; Horizon runs the voice server on its own threads either way"),
             e!("backwards_compatibility", false, "Let 2.5.x and 2.6.x clients connect (experimental)",
                 "Less secure: old clients send their player id instead of a connection id and skip the address check"),
         ];
@@ -104,7 +104,7 @@ impl ServerConfig {
             broadcast_range: dbl(&v, "broadcast_range", -1.0, -1.0, f64::MAX),
             allow_pings: boolean(&v, "allow_pings", true),
             use_natives: boolean(&v, "use_natives", true),
-            threaded_server_support: boolean(&v, "threaded_server_support", false),
+            threaded_server_support: boolean(&v, "threaded_server_support", true),
             backwards_compatibility: boolean(&v, "backwards_compatibility", false),
         }
     }

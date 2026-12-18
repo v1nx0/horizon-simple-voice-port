@@ -45,6 +45,8 @@ struct Source {
     buf: VecDeque<f32>,
     gain: [f32; 2],
     playing: bool,
+    /// When audio last arrived: SVC's TalkCache counts a voice as talking for 250 ms after.
+    pushed: Option<std::time::Instant>,
 }
 
 /// Every speaker's pending audio, mixed to stereo at 48 kHz and pulled at the device's rate.
@@ -66,8 +68,9 @@ impl Default for Mixer {
 impl Mixer {
     /// Queues decoded 48 kHz mono samples for `id`.
     pub fn push(&mut self, id: Uuid, pcm: &[f32]) {
-        let s = self.sources.entry(id).or_insert_with(|| Source { buf: VecDeque::new(), gain: [1.0; 2], playing: false });
+        let s = self.sources.entry(id).or_insert_with(|| Source { buf: VecDeque::new(), gain: [1.0; 2], playing: false, pushed: None });
         s.buf.extend(pcm);
+        s.pushed = Some(std::time::Instant::now());
         let over = s.buf.len().saturating_sub(MAX_FRAMES.max(2 * self.start_frames) * FRAME);
         s.buf.drain(..over);
     }
@@ -82,7 +85,7 @@ impl Mixer {
     }
     /// Queues a whole sound at once, past the voice buffer's cap (the speaker test).
     pub fn play(&mut self, id: Uuid, pcm: &[f32]) {
-        self.sources.entry(id).or_insert_with(|| Source { buf: VecDeque::new(), gain: [1.0; 2], playing: false }).buf.extend(pcm);
+        self.sources.entry(id).or_insert_with(|| Source { buf: VecDeque::new(), gain: [1.0; 2], playing: false, pushed: None }).buf.extend(pcm);
     }
     pub fn remove(&mut self, id: Uuid) {
         self.sources.remove(&id);
@@ -91,9 +94,10 @@ impl Mixer {
     pub fn clear(&mut self) {
         self.sources.retain(|id, _| *id == TEST_SOUND);
     }
-    /// Whether `id` has audio waiting or playing.
+    /// Whether `id` has audio waiting or playing, or had some in the last 250 ms (so the
+    /// talking ring doesn't flicker between packets).
     pub fn active(&self, id: Uuid) -> bool {
-        self.sources.get(&id).is_some_and(|s| !s.buf.is_empty())
+        self.sources.get(&id).is_some_and(|s| !s.buf.is_empty() || s.pushed.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(250)))
     }
 
     fn next_frame(&mut self) -> [f32; 2] {
@@ -151,6 +155,13 @@ pub struct Audio {
     speaker: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// Device errors for the game thread to put in chat (SVC's `sendModErrorMessage`): key, detail.
+pub static ERRORS: Mutex<Vec<(&'static str, String)>> = Mutex::new(Vec::new());
+
+fn report(key: &'static str, detail: String) {
+    ERRORS.lock().unwrap_or_else(|e| e.into_inner()).push((key, detail));
+}
+
 impl Audio {
     /// Opens the named devices (empty: the system defaults). Microphone frames go to `mic`; the
     /// speaker plays `mixer`; no `mic` opens only the speaker. A device that fails to open is
@@ -165,8 +176,22 @@ impl Audio {
             .name("VoiceChatAudio".into())
             .spawn(move || {
                 let host = cpal::default_host();
-                let open_mic = || open_input(&host, &mic_name, mic.clone()?).map_err(|e| log::warn!("Microphone unavailable: {e}")).ok();
-                let open_speaker = || open_output(&host, &speaker_name, mixer.clone()).map_err(|e| log::warn!("Speaker unavailable: {e}")).ok();
+                let open_mic = || {
+                    open_input(&host, &mic_name, mic.clone()?)
+                        .map_err(|e| {
+                            log::warn!("Microphone unavailable: {e}");
+                            report("message.voicechat.microphone_unavailable", e.to_string());
+                        })
+                        .ok()
+                };
+                let open_speaker = || {
+                    open_output(&host, &speaker_name, mixer.clone())
+                        .map_err(|e| {
+                            log::warn!("Speaker unavailable: {e}");
+                            report("message.voicechat.speaker_unavailable", e.to_string());
+                        })
+                        .ok()
+                };
                 let mut input = open_mic();
                 let mut output = open_speaker();
                 speaker_ok.store(output.is_some(), std::sync::atomic::Ordering::Relaxed);

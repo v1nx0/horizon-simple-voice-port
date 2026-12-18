@@ -27,6 +27,8 @@
   "message.voicechat.mic_test.enabled": "Stop hearing yourself",
   "message.voicechat.mic_test.disabled": "Hear yourself to test your microphone",
   "message.voicechat.mic_test_unavailable": "Join a server with voice chat to test your microphone",
+  "message.voicechat.microphone_unavailable": "Microphone unavailable",
+  "message.voicechat.speaker_unavailable": "Speaker unavailable",
   "message.voicechat.activation_type": "Activation Method: %s",
   "message.voicechat.activation_type.ptt": "Push to Talk",
   "message.voicechat.activation_type.voice": "Voice",

@@ -277,6 +277,11 @@ impl Session {
         self.mixer.lock().unwrap_or_else(|e| e.into_inner()).active(channel)
     }
 
+    /// SVC's debug overlay: each audio channel with the packets it holds back for a missing one.
+    pub fn channel_debug(&self) -> Vec<(Uuid, usize)> {
+        self.speakers.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(id, s)| (*id, s.early.len())).collect()
+    }
+
     /// Whether `channel` is speaking now in a whisper.
     pub fn is_whispering(&self, channel: Uuid) -> bool {
         self.is_speaking(channel) && self.speakers.lock().unwrap_or_else(|e| e.into_inner()).get(&channel).is_some_and(|s| s.whispering)
