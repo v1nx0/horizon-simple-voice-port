@@ -1574,7 +1574,9 @@ impl Ui {
     fn filter(&mut self, before: [String; 2]) {
         // A new search starts the list from the top (SVC's setFilter).
         self.scroll = 0.0;
-        let checks: [(Option<WidgetId>, fn(&str) -> bool); 2] = [(self.name_field, valid_group_name), (self.password_field, valid_group_password)];
+        // The recording folder page's path field takes any text; only group fields are checked.
+        let name_check = if self.page == Page::RecordingFolder { None } else { self.name_field };
+        let checks: [(Option<WidgetId>, fn(&str) -> bool); 2] = [(name_check, valid_group_name), (self.password_field, valid_group_password)];
         for ((id, ok), old) in checks.into_iter().zip(before) {
             let Some(f) = id.and_then(|id| self.fields.text_field_mut(id)) else { continue };
             if !f.value().is_empty() && !ok(f.value()) {
