@@ -227,9 +227,12 @@ const SECRET_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 fn request_secret(host: &mut dyn ClientHost, c: &mut Client, n: u8) {
     let names: Vec<&str> = channel::TO_SERVER.iter().chain(channel::TO_CLIENT.iter()).copied().collect();
     send_raw(host, "minecraft:register", names.join("\0").as_bytes());
-    send(host, &ToServer::RequestSecret { compatibility_version: COMPATIBILITY_VERSION });
+    // An SVC 2.6.x server only accepts version 20 and answers 21 with "incompatible", so every
+    // other try asks as 20; the secret's format says which one the server took.
+    let version = if n % 2 == 0 { 20 } else { COMPATIBILITY_VERSION };
+    send(host, &ToServer::RequestSecret { compatibility_version: version });
     c.last_request = Some((std::time::Instant::now(), n));
-    log::info!("Asked the server for the voice chat secret ({n}/{SECRET_TRIES}, compatibility version {COMPATIBILITY_VERSION})");
+    log::info!("Asked the server for the voice chat secret ({n}/{SECRET_TRIES}, compatibility version {version})");
 }
 
 fn send_raw(host: &mut dyn ClientHost, channel: &str, data: &[u8]) {
