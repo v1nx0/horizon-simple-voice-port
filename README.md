@@ -43,6 +43,8 @@ A Rust port of [Simple Voice Chat](https://github.com/henkelmax/simple-voice-cha
 
 ## Install
 
+**Requires** the Horizon update of Dec 13, 2026 (`nightly-2026-12-13-7ec3f5b`) or newer. On an older version the launcher leaves the mod out of the build: set the instance to the Dec 13 update in its settings (Installation, Game version), then build again.
+
 **Players:** add `voicechat_client.hmod` to your Horizon instance. The first time you join a server with voice chat, press **V** to run the setup.
 
 **Voice in your own worlds (singleplayer and LAN):** add `voicechat.hmod` to your instance as well. When you open your world to LAN, friends who have Simple Voice Chat (this client mod or the Java one) get voice chat too. They don't need the server mod. Turn it off with `run_local_server=false` in `config/voicechat/voicechat-client.properties`.
