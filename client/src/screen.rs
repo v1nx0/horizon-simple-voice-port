@@ -646,7 +646,7 @@ impl Ui {
             _ if self.device_page().is_some() => {
                 let mic = self.device_page() == Some(true);
                 let current = if mic { &c.cfg.microphone } else { &c.cfg.speaker };
-                let icon = if mic { "microphone_button" } else { "speaker_button" };
+                let icon = if mic { "microphone" } else { "speaker" };
                 std::iter::once((String::new(), tr(host, if mic { "message.voicechat.default_microphone" } else { "message.voicechat.default_speaker" }, &[])))
                     .chain(self.devices.iter().map(|d| (d.clone(), d.clone())))
                     .map(|(id, label)| Row { icon: Some(icon), selected: *current == id, ..row(label, RowAct::Device(id)) })
@@ -1206,7 +1206,7 @@ impl Ui {
                 let b = test_button(r);
                 let on = over(b, mouse);
                 let _ = draw.widget_button(b, &Text::literal(""), true, on);
-                draw.sprite(&icon_sprite("speaker_button"), [0.0, 0.0, 16.0, 16.0], [b[0] + 2.0, b[1] + 2.0, 16.0, 16.0], None);
+                draw.sprite(&icon_sprite("test_speaker"), [0.0, 0.0, 16.0, 16.0], [b[0] + 2.0, b[1] + 2.0, 16.0, 16.0], None);
                 if on {
                     tooltip = vec![Text::literal(tr(host, "message.voicechat.test_speaker", &[]))];
                     continue;
@@ -1605,11 +1605,7 @@ impl Ui {
 fn member_icon(draw: &mut dyn DrawContext, id: Uuid, name: &str, at: [f32; 2], scale: f32, talking: bool, deafened: bool) {
     let [x, y] = at;
     if talking && !deafened {
-        let (s, side) = (scale, 10.0 * scale);
-        draw.fill([x, y, side, s], WHITE);
-        draw.fill([x, y + side - s, side, s], WHITE);
-        draw.fill([x, y + s, s, side - 2.0 * s], WHITE);
-        draw.fill([x + side - s, y + s, s, side - 2.0 * s], WHITE);
+        draw.sprite(&icon_sprite("talk_outline"), [0.0, 0.0, 10.0, 10.0], [x, y, 10.0 * scale, 10.0 * scale], None);
     }
     let face = [(x + scale).round(), (y + scale).round(), (8.0 * scale).round(), (8.0 * scale).round()];
     head(draw, id, name, face);

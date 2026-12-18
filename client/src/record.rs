@@ -14,6 +14,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 const BITRATE: u32 = 320;
+/// Files per session: a server sending audio on endless channels can't fill the disk with files.
+const MAX_TRACKS: usize = 256;
 
 enum Msg {
     /// A player's stereo audio, interleaved, heard `at` after the session started.
@@ -127,8 +129,11 @@ fn write_session(rx: Receiver<Msg>, dir: &Path, names: &Mutex<HashMap<Uuid, Stri
 
 fn append(tracks: &mut HashMap<Uuid, Track>, dir: &Path, names: &Mutex<HashMap<Uuid, String>>, id: Uuid, at: std::time::Duration, data: &[f32], quality: u8) -> Result<(), String> {
     if !tracks.contains_key(&id) {
+        if tracks.len() >= MAX_TRACKS {
+            return Ok(());
+        }
         let name = names.lock().unwrap_or_else(|e| e.into_inner()).get(&id).filter(|n| !n.trim().is_empty()).cloned().unwrap_or_else(|| format!("system-{id}"));
-        let file = File::create_new(dir.join(format!("{}.mp3", file_name(&name)))).map_err(|e| e.to_string())?;
+        let file = create_track_file(dir, &file_name(&name)).map_err(|e| e.to_string())?;
         let enc = Mp3Encoder::new(Mp3EncoderConfig { bitrate_kbps: BITRATE, vbr_quality: None, effort: quality });
         tracks.insert(id, Track { enc, file, pos: 0 });
     }
@@ -155,6 +160,18 @@ fn append(tracks: &mut HashMap<Uuid, Track>, dir: &Path, names: &Mutex<HashMap<U
     drain(t)
 }
 
+/// `<name>.mp3`, or `<name> (2).mp3` and on when two players share a name.
+fn create_track_file(dir: &Path, name: &str) -> std::io::Result<File> {
+    for n in 1.. {
+        let path = if n == 1 { dir.join(format!("{name}.mp3")) } else { dir.join(format!("{name} ({n}).mp3")) };
+        match File::create_new(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 100 => continue,
+            other => return other,
+        }
+    }
+    unreachable!()
+}
+
 fn drain(t: &mut Track) -> Result<(), String> {
     while let Ok(packet) = t.enc.next_packet() {
         t.file.write_all(&packet).map_err(|e| e.to_string())?;
@@ -163,8 +180,16 @@ fn drain(t: &mut Track) -> Result<(), String> {
 }
 
 /// SVC's `RECORDING_FILE_REPLACE_REGEX`: anything but letters, digits, `-`, `_` and spaces becomes `_`.
+/// Windows device names (`CON`, `NUL`, `COM1`...) get a trailing `_`: `CON.mp3` would be the console.
 fn file_name(name: &str) -> String {
-    name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' ') { c } else { '_' }).collect()
+    let mut out: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' ') { c } else { '_' }).collect();
+    let upper = out.trim_end().to_ascii_uppercase();
+    let device = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (upper.len() == 4 && (upper.starts_with("COM") || upper.starts_with("LPT")) && upper.as_bytes()[3].is_ascii_digit());
+    if device {
+        out.push('_');
+    }
+    out
 }
 
 /// SVC's folder name, `yyyy-MM-dd-HH-mm-ss-SSS`.
@@ -192,21 +217,26 @@ mod tests {
     #[test]
     fn names_dates_and_a_session_with_a_gap() {
         assert_eq!(file_name("Steve.Jr/ä"), "Steve_Jr__");
+        assert_eq!((file_name("CON"), file_name("com1"), file_name("Console")), ("CON_".into(), "com1_".into(), "Console".into()));
         assert_eq!(folder_name(UNIX_EPOCH + std::time::Duration::from_millis(1_766_059_445_123)), "2025-12-18-12-04-05-123");
         let dir = std::env::temp_dir().join(format!("vc-rec-{}", std::process::id()));
         let r = Recorder::start(&dir, "", 2).unwrap();
         let id = Uuid::from_u128(7);
         r.names.lock().unwrap().insert(id, "Alex".into());
+        // A second player with the same name gets its own file.
+        r.names.lock().unwrap().insert(Uuid::from_u128(8), "Alex".into());
         let tone: Vec<f32> = (0..960).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
         r.mono(id, &tone);
         std::thread::sleep(std::time::Duration::from_millis(300));
         r.stereo(id, &tone, [0.2, 0.8]);
+        r.mono(Uuid::from_u128(8), &tone);
         let out = r.dir.clone();
         r.finish().recv().unwrap().unwrap();
         let mp3 = std::fs::read(out.join("Alex.mp3")).unwrap();
         // Frame sync at the start, and at least the 300 ms gap of audio: 320 kbps is 40 kB/s.
         assert_eq!((mp3[0], mp3[1] & 0xE0), (0xFF, 0xE0));
         assert!(mp3.len() > 12_000, "{}", mp3.len());
+        assert!(out.join("Alex (2).mp3").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

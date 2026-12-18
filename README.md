@@ -141,6 +141,10 @@ Toggle buttons use a 2x2 sheet: top left off, top right on, bottom left greyed o
 | <img src="docs/icons/buttons/speaker_button.png" width="72"> | `icons/speaker_button` | Turn voice chat off or on; also the speaker test-sound button |
 | <img src="docs/icons/buttons/hide_button.png" width="72"> | `icons/hide_button` | Hide icons |
 | <img src="docs/icons/buttons/record_button.png" width="72"> | `icons/record_button` | Record (off, recording, unavailable) |
+| <img src="docs/icons/buttons/microphone.png" width="72"> | `icons/microphone` | Microphone rows in Select Microphone |
+| <img src="docs/icons/buttons/speaker.png" width="72"> | `icons/speaker` | Speaker rows in Select Speaker |
+| <img src="docs/icons/buttons/test_speaker.png" width="72"> | `icons/test_speaker` | Play the test sound on the chosen speaker |
+| <img src="docs/icons/buttons/talk_outline.png" width="72"> | `icons/talk_outline` | White frame around a talking member's head (group screen and group HUD) |
 | <img src="docs/icons/buttons/group_hud_button.png" width="72"> | `icons/group_hud_button` | Show the group HUD |
 | <img src="docs/icons/buttons/adjust_volumes.png" width="40"> | `icons/adjust_volumes` | Opens the volumes screen |
 | <img src="docs/icons/buttons/leave.png" width="40"> | `icons/leave` | Leave your group |

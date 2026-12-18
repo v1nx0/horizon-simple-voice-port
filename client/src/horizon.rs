@@ -232,6 +232,10 @@ fn held(host: &dyn ClientHost, id: &str) -> bool {
 
 /// Shows a folder in the system's file manager.
 fn open_folder(dir: &std::path::Path) {
+    // Only folders: given a file, the file manager would open (or run) it.
+    if !dir.is_dir() {
+        return;
+    }
     let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     if let Err(e) = std::process::Command::new(opener).arg(dir).spawn() {
         log::warn!("Can't open {}: {e}", dir.display());
