@@ -575,6 +575,7 @@ dependencies = [
  "log",
  "nnnoiseless",
  "num-traits",
+ "realfft",
  "rusty-opus",
  "rusty_mp3",
  "sha2",

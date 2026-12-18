@@ -7,7 +7,7 @@ use crate::screen::{Ctx, Page, Pending, Ui};
 use crate::proto::{COMPATIBILITY_VERSION, ClientGroup, FromServer, InitData, PlayerState, ToServer, VolumeCategory, channel, split_host_port};
 use crate::voice::{MicSettings, MicTest, Session};
 use mod_api::{
-    ClientDisconnectingEvent, ClientHost, ClientModifiers, ClientPacketEvent, ClientTickPreEvent, Flow, Hooks, Identifier, KeyConflictContext,
+    ClientDisconnectingEvent, ClientHost, CommandEvent, ClientModifiers, ClientPacketEvent, ClientTickPreEvent, Flow, Hooks, Identifier, KeyConflictContext,
     KeyRegistration, Registrar, RegistrationContext, RenderGuiPostEvent, RenderPlayerPostEvent, ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent,
     ScreenCharTypedPreEvent, ScreenMouseButtonReleasedPreEvent, ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent,
     ScreenRenderPostEvent, ServerboundPlayPacket,
@@ -52,6 +52,8 @@ struct Client {
     mic_test: Option<(MicTest, Audio)>,
     /// A stopped recording still being written: its folder, and the writer's answer.
     saving: Option<(std::path::PathBuf, std::sync::mpsc::Receiver<Result<(), String>>)>,
+    /// Folders of saved recordings; the chat link opens one by its index, never a path from chat.
+    recordings: Vec<std::path::PathBuf>,
 }
 
 impl Client {
@@ -100,7 +102,8 @@ impl Client {
                 let mut style = mod_api::text::TextStyle::default();
                 style.color = Some("gray".into());
                 style.underlined = Some(true);
-                style.click = Some(mod_api::text::TextClick::CopyToClipboard(path.clone()));
+                self.recordings.push(dir.clone());
+                style.click = Some(mod_api::text::TextClick::RunCommand(format!("/{OPEN_RECORDING} {}", self.recordings.len() - 1)));
                 style.hover = Some(mod_api::text::TextHover::Text(Box::new(mod_api::Text::literal(crate::screen::tr(&*host, "message.voicechat.open_folder", &[])))));
                 let template = crate::screen::tr(&*host, "message.voicechat.save_session", &[]);
                 let (before, after) = template.split_once("%s").unwrap_or((&template, ""));
@@ -226,6 +229,8 @@ fn held(host: &dyn ClientHost, id: &str) -> bool {
         _ => host.is_down(MOD_ID, id),
     }
 }
+
+const OPEN_RECORDING: &str = "voicechat_open_recording";
 
 /// A message over the hotbar, as SVC's `sendOverlayMessage`.
 fn overlay(host: &mut dyn ClientHost, key: &str) {
@@ -355,6 +360,18 @@ impl Hooks for VoicechatClientMod {
                 KeyRegistration::new(id, key).label(&format!("key.{id}")).modifiers(ClientModifiers::default()).category("key.category.voicechat.voicechat").context(KeyConflictContext::InGame),
             );
         }
+    }
+
+    /// The saved-recording chat link: opens that folder in the file manager (SVC's `OpenFile` click).
+    fn command(&self, _: &mut dyn ClientHost, event: &mut CommandEvent<'_>) -> Flow {
+        let Some(index) = event.command.strip_prefix(OPEN_RECORDING).and_then(|i| i.trim().parse::<usize>().ok()) else { return Flow::Continue };
+        if let Some(dir) = with_client(|c| c.recordings.get(index).cloned()) {
+            let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+            if let Err(e) = std::process::Command::new(opener).arg(&dir).spawn() {
+                log::warn!("Can't open {}: {e}", dir.display());
+            }
+        }
+        Flow::Cancel
     }
 
     fn client_packet(&self, host: &mut dyn ClientHost, event: &mut ClientPacketEvent<'_>) {

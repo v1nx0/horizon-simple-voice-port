@@ -3,6 +3,7 @@
 //! the mixer with positional gains. Game-independent; `horizon.rs` drives it.
 
 use crate::audio::{FRAME, Mixer, RATE};
+use crate::agc::Agc;
 use crate::config::Activation;
 use crate::proto::*;
 use crate::secret::Secret;
@@ -43,42 +44,18 @@ impl MicSettings {
     }
 
     /// SVC's `MicrophoneProcessor.preprocess` after the denoiser: automatic gain, or the fixed gain.
-    fn gain(&self, agc: &mut Agc, frame: Vec<f32>, speech: f32, ptt: bool) -> Vec<f32> {
-        if self.agc {
+    fn gain(&self, agc: &mut Agc, mut frame: Vec<f32>, speech: f32, ptt: bool) -> Vec<f32> {
+        if self.agc && frame.len() == FRAME {
             // SVC raises the gain only on clear speech the user is sending (`shouldAdjustGain`).
-            agc.process(frame, speech >= 0.95 && (ptt || self.activation == Activation::Voice))
+            let raise = speech >= 0.95 && (ptt || self.activation == Activation::Voice);
+            agc.process(&mut frame, speech, if raise { 12.0 } else { 0.0 });
+            frame
         } else {
             amplify(frame, self.gain_db)
         }
     }
 }
 
-/// Automatic gain control with SVC's Speex limits: up 12 dB/s (only while `raise`), down 40 dB/s,
-/// at most +30 dB.
-/// shortcut: levels on frame RMS, not Speex's spectral loudness; port Speex preprocess if users hear a difference.
-#[derive(Default)]
-pub struct Agc {
-    gain_db: f32,
-}
-
-impl Agc {
-    const TARGET_DB: f32 = -20.0;
-    const STEP_UP: f32 = 12.0 * 0.02;
-    const STEP_DOWN: f32 = 40.0 * 0.02;
-
-    fn process(&mut self, frame: Vec<f32>, raise: bool) -> Vec<f32> {
-        let rms = (frame.iter().map(|s| s * s).sum::<f32>() / frame.len().max(1) as f32).sqrt();
-        if rms > 1e-4 {
-            let want = (Self::TARGET_DB - 20.0 * rms.log10()).min(30.0);
-            if want > self.gain_db && raise {
-                self.gain_db = (self.gain_db + Self::STEP_UP).min(want);
-            } else if want < self.gain_db {
-                self.gain_db = (self.gain_db - Self::STEP_DOWN).max(want);
-            }
-        }
-        amplify(frame, self.gain_db as f64)
-    }
-}
 
 /// State the game thread, the network thread and the microphone thread share.
 pub struct Shared {
@@ -462,7 +439,7 @@ impl Handle {
             sh.talking.store(false, Relaxed);
         };
         let mut denoiser = Denoiser::new();
-        let mut agc = Agc::default();
+        let mut agc = Agc::new(FRAME, RATE);
         while !sh.closed.load(Relaxed) {
             let frame = match frames.recv_timeout(Duration::from_millis(100)) {
                 Ok(f) => f,
@@ -531,7 +508,7 @@ impl MicTest {
         std::thread::Builder::new().name("VoiceTestingThread".into()).spawn(move || {
             let mut hold = 0;
             let mut denoiser = Denoiser::new();
-            let mut agc = Agc::default();
+            let mut agc = Agc::new(FRAME, RATE);
             while !sh.closed.load(Relaxed) {
                 let Ok(frame) = rx.recv_timeout(Duration::from_millis(100)) else { continue };
                 let m = *sh.mic.lock().unwrap_or_else(|e| e.into_inner());
@@ -680,20 +657,6 @@ mod reorder_tests {
 
 #[cfg(test)]
 mod denoiser_tests {
-    #[test]
-    fn agc_raises_quiet_speech_only_when_allowed_and_drops_loud() {
-        let quiet = vec![0.01f32; 960];
-        let mut agc = super::Agc::default();
-        let held = agc.process(quiet.clone(), false);
-        assert!((held[0] - 0.01).abs() < 1e-6);
-        for _ in 0..200 {
-            agc.process(quiet.clone(), true);
-        }
-        assert!(agc.gain_db > 15.0, "{}", agc.gain_db);
-        let before = agc.gain_db;
-        agc.process(vec![0.9f32; 960], false);
-        assert!((before - agc.gain_db - 0.8).abs() < 1e-4, "{before} {}", agc.gain_db);
-    }
 
     #[test]
     fn silence_is_not_speech_and_noise_is_reduced() {
