@@ -31,6 +31,10 @@ struct Client {
     requested: bool,
     /// The last secret request and how many were sent: a proxy can drop the first.
     last_request: Option<(std::time::Instant, u8)>,
+    /// The compatibility version of the last request, and the one the server last answered:
+    /// after a proxy move, ask that one first. Kept through `reset`.
+    asked_version: i32,
+    answered_version: Option<i32>,
     /// The speaker test playing, with its own speaker when there's no voice connection.
     test_sound: Option<(Option<Audio>, std::time::Instant)>,
     /// When we joined this world: the HUD shows "disconnected" only after SVC's 5 s start-up.
@@ -229,7 +233,10 @@ fn request_secret(host: &mut dyn ClientHost, c: &mut Client, n: u8) {
     send_raw(host, "minecraft:register", names.join("\0").as_bytes());
     // An SVC 2.6.x server only accepts version 20 and answers 21 with "incompatible", so every
     // other try asks as 20; the secret's format says which one the server took.
-    let version = if n % 2 == 0 { 20 } else { COMPATIBILITY_VERSION };
+    let first = c.answered_version.unwrap_or(COMPATIBILITY_VERSION);
+    let other = if first == COMPATIBILITY_VERSION { 20 } else { COMPATIBILITY_VERSION };
+    let version = if n % 2 == 1 { first } else { other };
+    c.asked_version = version;
     send(host, &ToServer::RequestSecret { compatibility_version: version });
     c.last_request = Some((std::time::Instant::now(), n));
     log::info!("Asked the server for the voice chat secret ({n}/{SECRET_TRIES}, compatibility version {version})");
@@ -385,6 +392,7 @@ fn on_secret(host: &mut dyn ClientHost, data: &[u8]) {
         // An offline mic test would hold the microphone alongside the new connection.
         c.mic_test = None;
         c.server_has_voice = true;
+        c.answered_version = Some(c.asked_version);
         c.legacy = init.legacy;
         c.joined_at.get_or_insert_with(std::time::Instant::now);
         c.own = Some(init.player_uuid);
@@ -509,6 +517,9 @@ impl Hooks for VoicechatClientMod {
             return on_secret(host, &p.data);
         }
         if !channel::TO_CLIENT.contains(&p.channel.as_str()) {
+            if p.channel.starts_with("voicechat:") {
+                log::info!("Ignored {} packet ({} bytes)", p.channel, p.data.len());
+            }
             return;
         }
         let legacy = with_client(|c| c.legacy);
@@ -857,7 +868,10 @@ impl Hooks for VoicechatClientMod {
     }
 
     fn client_disconnecting(&self, _: &dyn ClientHost, _: &mut ClientDisconnectingEvent) {
-        with_client(Client::reset);
+        with_client(|c| {
+            c.reset();
+            c.answered_version = None;
+        });
     }
 
     fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
