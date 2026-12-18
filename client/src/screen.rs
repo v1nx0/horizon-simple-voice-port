@@ -410,7 +410,9 @@ fn head(draw: &mut dyn DrawContext, id: Uuid, name: &str, r: [f32; 4]) {
     profile.name = Some(name.to_owned());
     let face = Text::new(TextContent::Object(TextObject::Player { profile, hat: true, fallback: None }));
     let _ = draw.gui_paint(&[
-        GuiDraw::Push(vec![PoseOp::Translate(r[0], r[1]), PoseOp::Scale(r[2] / 8.0, r[3] / 8.0)]),
+        // The player glyph sits one of its pixels above the text line's top (measured in game):
+        // move it down so the face fills `r`.
+        GuiDraw::Push(vec![PoseOp::Translate(r[0], r[1] + r[3] / 8.0), PoseOp::Scale(r[2] / 8.0, r[3] / 8.0)]),
         GuiDraw::Text { text: face, x: 0, y: 0, color: WHITE, shadow: false },
         GuiDraw::Pop,
     ]);
