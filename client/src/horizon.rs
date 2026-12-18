@@ -441,6 +441,7 @@ impl Hooks for VoicechatClientMod {
             return;
         }
         let legacy = with_client(|c| c.legacy);
+
         let msg = match FromServer::decode(&p.channel, &p.data, legacy) {
             Ok(Some(m)) => m,
             Ok(None) => return,
@@ -457,6 +458,9 @@ impl Hooks for VoicechatClientMod {
         };
         let wrong_password = with_client(|c| match msg {
             FromServer::PlayerState(s) => {
+                if Some(s.uuid) == c.own {
+                    log::info!("The server says we are: disabled {}, muted {}, group {:?}", s.disabled_or_force_disabled(), s.muted || s.force_muted, s.group);
+                }
                 c.config(host).remember_name(s.uuid, &s.name, true);
                 if s.disconnected {
                     if let Some(session) = &c.session {
@@ -505,6 +509,15 @@ impl Hooks for VoicechatClientMod {
             FromServer::JoinedGroup { group, wrong_password } => {
                 if !wrong_password {
                     c.group = group;
+                    // An SVC 2.6.x server doesn't send us our own state: put ourselves in the
+                    // group so the group screen and HUD show our head. A state from the server
+                    // replaces this one.
+                    if let Some(own) = c.own {
+                        // shortcut: the client API has no own-name call, so the name comes from SVC's username cache; empty until a server has sent it once.
+                        let name = c.config(host).usernames.get(&own).cloned().unwrap_or_default();
+                        let s = c.states.entry(own).or_insert_with(|| PlayerState { disconnected: false, ..PlayerState::default_disconnected(own, &name) });
+                        s.group = group;
+                    }
                     let known = group.is_some_and(|g| c.groups.contains_key(&g));
                     if let Some(ui) = &mut c.ui {
                         ui.joined(group, known);

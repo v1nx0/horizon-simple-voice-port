@@ -487,6 +487,9 @@ impl Handle {
             }
             match encoder.encode(&frame, FRAME, &mut out) {
                 Ok(n) => {
+                    if !sending {
+                        log::info!("Sending voice{}", if whisper { " (whisper)" } else { "" });
+                    }
                     self.send(&VoicePacket::Mic { data: out[..n].to_vec(), sequence_number: seq, whispering: whisper });
                     if let Some(r) = sh.recorder.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                         r.mono(self.init.player_uuid, &frame);

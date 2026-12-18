@@ -1606,10 +1606,17 @@ impl Ui {
 /// the face's bottom-right corner.
 fn member_icon(draw: &mut dyn DrawContext, id: Uuid, name: &str, at: [f32; 2], scale: f32, talking: bool, deafened: bool) {
     let [x, y] = at;
-    if talking && !deafened {
-        draw.sprite(&icon_sprite("talk_outline"), [0.0, 0.0, 10.0, 10.0], [x, y, 10.0 * scale, 10.0 * scale], None);
-    }
     let face = [(x + scale).round(), (y + scale).round(), (8.0 * scale).round(), (8.0 * scale).round()];
+    if talking && !deafened {
+        // SVC's talk_outline: a white ring one cell unit thick round the face, in whole pixels
+        // (a scaled sprite smears at GUI scales that aren't multiples of its size).
+        let t = scale.round().max(1.0);
+        let [fx, fy, fw, fh] = face;
+        draw.fill([fx - t, fy - t, fw + 2.0 * t, t], WHITE);
+        draw.fill([fx - t, fy + fh, fw + 2.0 * t, t], WHITE);
+        draw.fill([fx - t, fy, t, fh], WHITE);
+        draw.fill([fx + fw, fy, t, fh], WHITE);
+    }
     head(draw, id, name, face);
     if deafened {
         // A tiny 9x9 speaker-off badge on the face's top-right corner, one badge pixel past its
