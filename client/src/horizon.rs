@@ -474,7 +474,9 @@ impl Hooks for VoicechatClientMod {
         }
         let legacy = with_client(|c| c.legacy);
 
-        let msg = match FromServer::decode(&p.channel, &p.data, legacy) {
+        // After a server move, states can come before the new secret says which format is used.
+        let decoded = FromServer::decode(&p.channel, &p.data, legacy).or_else(|e| if legacy { Err(e) } else { FromServer::decode(&p.channel, &p.data, true) });
+        let msg = match decoded {
             Ok(Some(m)) => m,
             Ok(None) => return,
             Err(_) => {
