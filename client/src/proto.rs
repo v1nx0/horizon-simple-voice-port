@@ -243,6 +243,12 @@ impl PlayerState {
             w.uuid(g);
         }
     }
+    /// `LegacyProtocolV20.writePlayerState` (SVC 2.6.x): two booleans, no mute.
+    pub fn read_legacy(r: &mut Reader) -> R<Self> {
+        let (disabled, disconnected, uuid, name) = (r.bool()?, r.bool()?, r.uuid()?, r.utf(256)?);
+        let group = if r.bool()? { Some(r.uuid()?) } else { None };
+        Ok(Self { uuid, name, muted: false, force_muted: false, disabled, force_disabled: false, disconnected, group })
+    }
     pub fn read(r: &mut Reader) -> R<Self> {
         let f = r.u8()?;
         let bit = |o: u8| f & (1 << o) != 0;
@@ -405,7 +411,8 @@ impl VolumeCategory {
         let (id, name) = (r.utf(16)?, r.utf(16)?);
         let (name_key, description, description_key) = (opt(r, 256)?, opt(r, 256)?, opt(r, 256)?);
         let icon = if r.bool()? { Some((0..256).map(|_| r.i32().map(|v| v as u32)).collect::<R<_>>()?) } else { None };
-        let parent = opt(r, 16)?;
+        // Protocol 20 categories end at the icon.
+        let parent = if r.remaining() == 0 { None } else { opt(r, 16)? };
         // SVC's constructor rejects bad ids, which fails the packet.
         if !valid_category_id(&id) || parent.as_deref().is_some_and(|p| !valid_category_id(p)) {
             return Err(DecodeError);
@@ -445,18 +452,19 @@ pub enum FromServer {
 }
 
 impl FromServer {
-    /// None for a channel this enum doesn't cover.
-    pub fn decode(channel_id: &str, body: &[u8]) -> R<Option<Self>> {
+    /// None for a channel this enum doesn't cover. `legacy`: the server speaks protocol 20.
+    pub fn decode(channel_id: &str, body: &[u8], legacy: bool) -> R<Option<Self>> {
         let r = &mut Reader::new(body);
+        let state = if legacy { PlayerState::read_legacy } else { PlayerState::read };
         Ok(Some(match channel_id {
-            channel::PLAYER_STATE => Self::PlayerState(PlayerState::read(r)?),
+            channel::PLAYER_STATE => Self::PlayerState(state(r)?),
             channel::PLAYER_STATES => {
                 let n = r.i32()?;
                 // Each state is at least 18 bytes: a count past what's left is a bad packet.
                 if n < 0 || n as usize > body.len() / 18 {
                     return Err(DecodeError);
                 }
-                Self::PlayerStates((0..n).map(|_| PlayerState::read(r)).collect::<R<_>>()?)
+                Self::PlayerStates((0..n).map(|_| state(r)).collect::<R<_>>()?)
             }
             channel::REMOVE_PLAYER_STATE => Self::RemovePlayerState(r.uuid()?),
             channel::JOINED_GROUP => {
@@ -562,16 +570,26 @@ pub struct InitData {
     pub groups_enabled: bool,
     pub voice_host: String,
     pub allow_recording: bool,
+    /// The server sent SVC 2.6.x's secret (protocol 20, `LegacyProtocolV20`): no connection id,
+    /// the player id stands in for it, and the voice handshake has no nonce.
+    pub legacy: bool,
 }
 
 impl InitData {
     pub fn decode(body: &[u8]) -> R<Self> {
+        Self::read(body, false).or_else(|_| Self::read(body, true))
+    }
+
+    fn read(body: &[u8], legacy: bool) -> R<Self> {
         let r = &mut Reader::new(body);
-        Ok(Self {
-            secret: r.bytes(SECRET_SIZE_BYTES)?.try_into().unwrap(),
-            connection_id: r.uuid()?,
-            server_port: r.i32()?,
-            player_uuid: r.uuid()?,
+        let secret = r.bytes(SECRET_SIZE_BYTES)?.try_into().unwrap();
+        let connection_id = if legacy { None } else { Some(r.uuid()?) };
+        let (server_port, player_uuid) = (r.i32()?, r.uuid()?);
+        let init = Self {
+            secret,
+            connection_id: connection_id.unwrap_or(player_uuid),
+            server_port,
+            player_uuid,
             codec: match r.u8()? {
                 0 => Codec::Voip,
                 1 => Codec::Audio,
@@ -584,7 +602,13 @@ impl InitData {
             groups_enabled: r.bool()?,
             voice_host: r.utf(32767)?,
             allow_recording: r.bool()?,
-        })
+            legacy,
+        };
+        // A whole packet or none: the two layouts differ by 16 bytes.
+        if r.remaining() != 0 {
+            return Err(DecodeError);
+        }
+        Ok(init)
     }
 
     /// Where the voice server is: `voice_host` may be empty (the game server's host and the
@@ -753,6 +777,8 @@ impl VoicePacket {
                 Self::LocationSound { channel_id, sender, location, data, sequence_number, distance, category: category(r, f)? }
             }
             0x5 => Self::Authenticate,
+            // Protocol 20's ack has no nonce.
+            0x6 if r.remaining() == 0 => Self::AuthenticateAck { nonce: [0; NONCE_SIZE_BYTES] },
             0x6 => Self::AuthenticateAck { nonce: r.bytes(NONCE_SIZE_BYTES)?.try_into().unwrap() },
             0x7 => Self::Ping { id: r.uuid()?, timestamp: r.i64()? },
             0x8 => Self::KeepAlive,
@@ -760,6 +786,28 @@ impl VoicePacket {
             0xA => Self::ConnectionCheckAck,
             _ => return Err(DecodeError),
         })
+    }
+}
+
+#[cfg(test)]
+mod legacy_tests {
+    use super::*;
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    /// Bytes a protocol 20 server (Donut SMP) sent.
+    #[test]
+    fn reads_protocol_20() {
+        let init = InitData::decode(&unhex("6c53549ebd9f4272acfb79f3c53003960000d902e9de9b6be45341cf8a6b53c8b201586400000004004052c0000000000000007530010e3137322e36352e3230302e31393801")).unwrap();
+        assert!(init.legacy);
+        assert_eq!((init.server_port, init.mtu_size, init.voice_chat_distance, init.keep_alive), (55554, 1024, 75.0, 30000));
+        assert_eq!((init.connection_id, init.voice_host.as_str(), init.allow_recording), (init.player_uuid, "172.65.200.198", true));
+        let state = unhex("0000ddac4232976849729f03c92cdfdefa780c50726f47616d657231303535010466a790b5ed44409737688e2456ffbd");
+        let Ok(Some(FromServer::PlayerState(s))) = FromServer::decode(channel::PLAYER_STATE, &state, true) else { panic!() };
+        assert_eq!((s.name.as_str(), s.disabled, s.group.is_some()), ("ProGamer1055", false, true));
+        assert_eq!(VoicePacket::decode(&[0x6]), Ok(VoicePacket::AuthenticateAck { nonce: [0; 16] }));
     }
 }
 
@@ -831,9 +879,9 @@ mod tests {
             (ToClient::JoinedGroup { group: Some(g.id), wrong_password: false }, FromServer::JoinedGroup { group: Some(g.id), wrong_password: false }),
             (ToClient::JoinedGroup { group: None, wrong_password: true }, FromServer::JoinedGroup { group: None, wrong_password: true }),
         ] {
-            assert_eq!(FromServer::decode(sent.channel(), &sent.encode()), Ok(Some(read)));
+            assert_eq!(FromServer::decode(sent.channel(), &sent.encode(), false), Ok(Some(read)));
         }
-        assert_eq!(FromServer::decode(channel::PLAYER_STATES, &i32::MAX.to_be_bytes()), Err(DecodeError));
+        assert_eq!(FromServer::decode(channel::PLAYER_STATES, &i32::MAX.to_be_bytes(), false), Err(DecodeError));
     }
 
     #[test]
@@ -843,10 +891,10 @@ mod tests {
         c.write(&mut w);
         // id, name, three optionals, icon flag + 256 ints, parent
         assert_eq!(w.0.len(), 6 + 6 + 1 + (1 + 1 + 5) + 1 + 1 + 1024 + 1 + 6);
-        assert_eq!(FromServer::decode(channel::ADD_CATEGORY, &w.0), Ok(Some(FromServer::AddCategory(c.clone()))));
+        assert_eq!(FromServer::decode(channel::ADD_CATEGORY, &w.0, false), Ok(Some(FromServer::AddCategory(c.clone()))));
         let mut bad = Writer::default();
         VolumeCategory { id: "Music".into(), ..c }.write(&mut bad);
-        assert_eq!(FromServer::decode(channel::ADD_CATEGORY, &bad.0), Err(DecodeError));
+        assert_eq!(FromServer::decode(channel::ADD_CATEGORY, &bad.0, false), Err(DecodeError));
         // A group sound with a category: flags 0b10 then the id.
         let p = VoicePacket::GroupSound { channel_id: Uuid::nil(), sender: Uuid::nil(), data: vec![], sequence_number: 0, category: Some("radio".into()) }.encode();
         assert_eq!(&p[p.len() - 7..], &[0b10, 5, b'r', b'a', b'd', b'i', b'o']);

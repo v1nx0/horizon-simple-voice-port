@@ -37,6 +37,8 @@ struct Client {
     joined_at: Option<std::time::Instant>,
     /// The server answered: it has voice chat.
     server_has_voice: bool,
+    /// The server speaks protocol 20 (SVC 2.6.x, or a server that treats us as such).
+    legacy: bool,
     /// Our muted/disabled state went to the server since connecting.
     state_sent: bool,
     /// The toggle keys' state last tick: a toggle fires once per press, not per auto-repeat.
@@ -133,6 +135,7 @@ impl Client {
         self.last_request = None;
         self.joined_at = None;
         self.server_has_voice = false;
+        self.legacy = false;
         self.groups.clear();
         self.states.clear();
         self.group = None;
@@ -323,9 +326,15 @@ impl log::Log for StderrLogger {
 // ---------------------------------------------------------------- the secret
 
 /// `voicechat:secret`: the server has voice chat; open the UDP session to it.
+/// The first 160 bytes, as hex, and the length.
+fn hex(data: &[u8]) -> String {
+    let shown: String = data.iter().take(160).map(|b| format!("{b:02x}")).collect();
+    format!("{} bytes {shown}", data.len())
+}
+
 fn on_secret(host: &mut dyn ClientHost, data: &[u8]) {
-    let Ok(init) = InitData::decode(data) else { return log::warn!("Unreadable voice chat secret packet") };
-    log::info!("Got the voice chat secret: voice server port {}", init.server_port);
+    let Ok(init) = InitData::decode(data) else { return log::warn!("Unreadable voice chat secret packet: {}", hex(data)) };
+    log::info!("Got the voice chat secret: voice server port {}{}", init.server_port, if init.legacy { " (protocol 20)" } else { "" });
     let game_host = host.client_session().client_server().and_then(|s| s.address).unwrap_or_else(|| "127.0.0.1".into());
     let (voice_host, port) = init.voice_address(split_host_port(&game_host).0);
     with_client(|c| {
@@ -333,6 +342,7 @@ fn on_secret(host: &mut dyn ClientHost, data: &[u8]) {
         // An offline mic test would hold the microphone alongside the new connection.
         c.mic_test = None;
         c.server_has_voice = true;
+        c.legacy = init.legacy;
         c.joined_at.get_or_insert_with(std::time::Instant::now);
         c.own = Some(init.player_uuid);
         c.groups_enabled = init.groups_enabled;
@@ -430,10 +440,20 @@ impl Hooks for VoicechatClientMod {
         if !channel::TO_CLIENT.contains(&p.channel.as_str()) {
             return;
         }
-        let msg = match FromServer::decode(&p.channel, &p.data) {
+        let legacy = with_client(|c| c.legacy);
+        let msg = match FromServer::decode(&p.channel, &p.data, legacy) {
             Ok(Some(m)) => m,
             Ok(None) => return,
-            Err(_) => return log::warn!("Unreadable {} packet", p.channel),
+            Err(_) => {
+                // One sample per channel is enough to see the format; a busy server sends hundreds.
+                static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                if !seen.contains(&p.channel) {
+                    seen.push(p.channel.clone());
+                    log::warn!("Unreadable {} packet: {}", p.channel, hex(&p.data));
+                }
+                return;
+            }
         };
         let wrong_password = with_client(|c| match msg {
             FromServer::PlayerState(s) => {
@@ -733,7 +753,12 @@ impl Hooks for VoicechatClientMod {
             s.shared.whisper.store(held(host, "whisper"), Relaxed);
             if s.is_connected() && (changed || !c.state_sent) {
                 c.state_sent = true;
-                send(host, &ToServer::UpdateState { muted: cfg.muted, disabled: cfg.disabled || !cfg.onboarding_finished });
+                let disabled = cfg.disabled || !cfg.onboarding_finished;
+                send(host, &ToServer::UpdateState { muted: cfg.muted, disabled });
+                if c.legacy {
+                    // SVC 2.6.x's own channel: only whether we're deafened.
+                    send_raw(host, "voicechat:update_state", &[disabled as u8]);
+                }
             }
             if cfg.disabled || !cfg.onboarding_finished {
                 s.mixer.lock().unwrap_or_else(|e| e.into_inner()).clear();

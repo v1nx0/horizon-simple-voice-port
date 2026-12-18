@@ -306,8 +306,12 @@ struct Handle {
 
 impl Handle {
     fn send(&self, p: &VoicePacket) {
+        self.send_plain(&p.encode());
+    }
+
+    fn send_plain(&self, plain: &[u8]) {
         let mut w = Writer::default();
-        w.u8(MAGIC_BYTE).uuid(&self.init.connection_id).byte_array(&self.secret.encrypt(&p.encode()));
+        w.u8(MAGIC_BYTE).uuid(&self.init.connection_id).byte_array(&self.secret.encrypt(plain));
         if let Err(e) = self.socket.send(&w.0) {
             log::debug!("Voice packet not sent: {e}");
         }
@@ -322,6 +326,14 @@ impl Handle {
             if !sh.connected.load(Relaxed) && last_try.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
                 last_try = Some(Instant::now());
                 match nonce {
+                    // Protocol 20 (SVC 2.6.x): authentication carries the player and the secret,
+                    // and the connection check has no nonce.
+                    None if self.init.legacy => {
+                        let mut w = Writer::default();
+                        w.u8(0x5).uuid(&self.init.player_uuid).raw(&self.init.secret);
+                        self.send_plain(&w.0);
+                    }
+                    Some(_) if self.init.legacy => self.send_plain(&[0x9]),
                     None => self.send(&VoicePacket::Authenticate),
                     Some(nonce) => self.send(&VoicePacket::ConnectionCheck { nonce }),
                 }
