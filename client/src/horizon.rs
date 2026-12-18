@@ -312,7 +312,9 @@ impl log::Log for StderrLogger {
     }
     fn log(&self, r: &log::Record) {
         if self.enabled(r.metadata()) && r.target().starts_with("mod_voicechat_client") {
-            eprintln!("[voicechat] {}: {}", r.level(), r.args());
+            // Not eprintln!: it panics when the launcher stops reading the game's stderr, and a
+            // panic here takes the game down.
+            let _ = writeln!(std::io::stderr(), "[voicechat] {}: {}", r.level(), r.args());
             if let Some(f) = LOG_FILE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                 let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                 let (h, m, sec) = (secs / 3600 % 24, secs / 60 % 60, secs % 60);
