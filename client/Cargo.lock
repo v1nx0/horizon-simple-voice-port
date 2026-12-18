@@ -576,6 +576,7 @@ dependencies = [
  "nnnoiseless",
  "num-traits",
  "rusty-opus",
+ "rusty_mp3",
  "sha2",
  "uuid",
 ]
@@ -981,6 +982,12 @@ name = "rusty-opus"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3255d1fe9772031f725ddb6207044332972ce62ec16f838fc41eeace8983fba8"
+
+[[package]]
+name = "rusty_mp3"
+version = "1.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aecb9748e48a2f385b93b3a69c64618f81167e0425f726244db4b08791f4462d"
 
 [[package]]
 name = "same-file"

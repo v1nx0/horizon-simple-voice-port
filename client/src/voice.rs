@@ -32,12 +32,51 @@ pub struct MicSettings {
     /// SVC's `denoiser` and `voice_activity_detection` (RNNoise's speech detection).
     pub denoise: bool,
     pub vad: bool,
+    /// SVC's `automatic_gain_control`: replaces `gain_db` when on.
+    pub agc: bool,
 }
 
 impl MicSettings {
     /// Whether RNNoise has work: the denoiser, or speech detection for voice activation.
     fn needs_rnnoise(&self) -> bool {
-        self.denoise || (self.vad && self.activation == Activation::Voice)
+        self.denoise || self.agc || (self.vad && self.activation == Activation::Voice)
+    }
+
+    /// SVC's `MicrophoneProcessor.preprocess` after the denoiser: automatic gain, or the fixed gain.
+    fn gain(&self, agc: &mut Agc, frame: Vec<f32>, speech: f32, ptt: bool) -> Vec<f32> {
+        if self.agc {
+            // SVC raises the gain only on clear speech the user is sending (`shouldAdjustGain`).
+            agc.process(frame, speech >= 0.95 && (ptt || self.activation == Activation::Voice))
+        } else {
+            amplify(frame, self.gain_db)
+        }
+    }
+}
+
+/// Automatic gain control with SVC's Speex limits: up 12 dB/s (only while `raise`), down 40 dB/s,
+/// at most +30 dB.
+/// shortcut: levels on frame RMS, not Speex's spectral loudness; port Speex preprocess if users hear a difference.
+#[derive(Default)]
+pub struct Agc {
+    gain_db: f32,
+}
+
+impl Agc {
+    const TARGET_DB: f32 = -20.0;
+    const STEP_UP: f32 = 12.0 * 0.02;
+    const STEP_DOWN: f32 = 40.0 * 0.02;
+
+    fn process(&mut self, frame: Vec<f32>, raise: bool) -> Vec<f32> {
+        let rms = (frame.iter().map(|s| s * s).sum::<f32>() / frame.len().max(1) as f32).sqrt();
+        if rms > 1e-4 {
+            let want = (Self::TARGET_DB - 20.0 * rms.log10()).min(30.0);
+            if want > self.gain_db && raise {
+                self.gain_db = (self.gain_db + Self::STEP_UP).min(want);
+            } else if want < self.gain_db {
+                self.gain_db = (self.gain_db - Self::STEP_DOWN).max(want);
+            }
+        }
+        amplify(frame, self.gain_db as f64)
     }
 }
 
@@ -56,6 +95,8 @@ pub struct Shared {
     pub mic_test: AtomicBool,
     last_keep_alive: AtomicU64,
     pub mic: Mutex<MicSettings>,
+    /// The recording session, while one runs: what we send and what we hear goes into it.
+    pub recorder: Mutex<Option<crate::record::Recorder>>,
     start: Instant,
 }
 
@@ -72,6 +113,7 @@ impl Shared {
             mic_test: AtomicBool::new(false),
             last_keep_alive: AtomicU64::new(0),
             mic: Mutex::new(mic),
+            recorder: Mutex::new(None),
             start: Instant::now(),
         }
     }
@@ -377,16 +419,24 @@ impl Handle {
                 // A lost frame, given up on: conceal it.
                 if sp.decoder.decode(&[], FRAME, &mut pcm).is_ok() {
                     mixer.push(channel, &pcm);
+                    self.record(&mixer, channel, &pcm);
                 }
                 continue;
             }
             match sp.decoder.decode(&data, FRAME, &mut pcm) {
                 Ok(n) => {
                     sp.level = level_db(&pcm[..n.min(FRAME)]);
-                    mixer.push(channel, &pcm[..n.min(FRAME)])
+                    mixer.push(channel, &pcm[..n.min(FRAME)]);
+                    self.record(&mixer, channel, &pcm[..n.min(FRAME)]);
                 }
                 Err(e) => log::debug!("Undecodable voice packet {seq}: {e:?}"),
             }
+        }
+    }
+
+    fn record(&self, mixer: &Mixer, channel: Uuid, pcm: &[f32]) {
+        if let Some(r) = self.shared.recorder.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            r.stereo(channel, pcm, mixer.gain(channel));
         }
     }
 
@@ -412,6 +462,7 @@ impl Handle {
             sh.talking.store(false, Relaxed);
         };
         let mut denoiser = Denoiser::new();
+        let mut agc = Agc::default();
         while !sh.closed.load(Relaxed) {
             let frame = match frames.recv_timeout(Duration::from_millis(100)) {
                 Ok(f) => f,
@@ -425,7 +476,7 @@ impl Handle {
             // RNNoise only for frames that can be heard: not while muted, off or disconnected.
             let live = sh.mic_test.load(Relaxed) || !(m.muted || m.disabled || !sh.connected.load(Relaxed));
             let (frame, speech) = if live && m.needs_rnnoise() { denoiser.process(frame, m.denoise) } else { (frame, 0.0) };
-            let frame = amplify(frame, m.gain_db);
+            let frame = m.gain(&mut agc, frame, speech, sh.ptt.load(Relaxed));
             sh.level.store((((level_db(&frame) + 127.0) / 127.0) as f32).to_bits(), Relaxed);
             if sh.mic_test.load(Relaxed) {
                 // SVC plays back only what would be sent.
@@ -448,6 +499,9 @@ impl Handle {
             match encoder.encode(&frame, FRAME, &mut out) {
                 Ok(n) => {
                     self.send(&VoicePacket::Mic { data: out[..n].to_vec(), sequence_number: seq, whispering: whisper });
+                    if let Some(r) = sh.recorder.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                        r.mono(self.init.player_uuid, &frame);
+                    }
                     seq += 1;
                     sending = true;
                     sh.talking.store(true, Relaxed);
@@ -477,11 +531,12 @@ impl MicTest {
         std::thread::Builder::new().name("VoiceTestingThread".into()).spawn(move || {
             let mut hold = 0;
             let mut denoiser = Denoiser::new();
+            let mut agc = Agc::default();
             while !sh.closed.load(Relaxed) {
                 let Ok(frame) = rx.recv_timeout(Duration::from_millis(100)) else { continue };
                 let m = *sh.mic.lock().unwrap_or_else(|e| e.into_inner());
                 let (frame, speech) = if m.needs_rnnoise() { denoiser.process(frame, m.denoise) } else { (frame, 0.0) };
-                let frame = amplify(frame, m.gain_db);
+                let frame = m.gain(&mut agc, frame, speech, sh.ptt.load(Relaxed));
                 sh.level.store((((level_db(&frame) + 127.0) / 127.0) as f32).to_bits(), Relaxed);
                 if sh.transmits(&m, &frame, speech, true, &mut hold) {
                     mx.lock().unwrap_or_else(|e| e.into_inner()).push(Uuid::nil(), &frame);
@@ -626,6 +681,21 @@ mod reorder_tests {
 #[cfg(test)]
 mod denoiser_tests {
     #[test]
+    fn agc_raises_quiet_speech_only_when_allowed_and_drops_loud() {
+        let quiet = vec![0.01f32; 960];
+        let mut agc = super::Agc::default();
+        let held = agc.process(quiet.clone(), false);
+        assert!((held[0] - 0.01).abs() < 1e-6);
+        for _ in 0..200 {
+            agc.process(quiet.clone(), true);
+        }
+        assert!(agc.gain_db > 15.0, "{}", agc.gain_db);
+        let before = agc.gain_db;
+        agc.process(vec![0.9f32; 960], false);
+        assert!((before - agc.gain_db - 0.8).abs() < 1e-4, "{before} {}", agc.gain_db);
+    }
+
+    #[test]
     fn silence_is_not_speech_and_noise_is_reduced() {
         let mut d = super::Denoiser::new();
         let mut seed = 1u32;
@@ -657,7 +727,7 @@ mod mic_test_tests {
 
     #[test]
     fn mic_test_plays_back_without_the_push_to_talk_key() {
-        let m = MicSettings { muted: false, disabled: false, activation: Activation::Ptt, threshold_db: -50.0, voice_deactivation_delay: 0, ptt_deactivation_delay: 0, gain_db: 0.0, output_buffer: 2, packet_threshold: 3, denoise: false, vad: false };
+        let m = MicSettings { muted: false, disabled: false, activation: Activation::Ptt, threshold_db: -50.0, voice_deactivation_delay: 0, ptt_deactivation_delay: 0, gain_db: 0.0, output_buffer: 2, packet_threshold: 3, denoise: false, vad: false, agc: false };
         let sh = Shared::new(m);
         let mut hold = 0;
         assert!(sh.transmits(&m, &[0.0; FRAME], 0.0, true, &mut hold));

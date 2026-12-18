@@ -21,6 +21,7 @@ const FONT_COLOR: u32 = 0xFF40_4040;
 const WHITE: u32 = 0xFFFF_FFFF;
 const GREY: u32 = 0xFFA0_A0A0;
 const RED: u32 = 0xFFFF_5555;
+const DARK_RED: u32 = 0xFFAA_0000;
 /// SVC's `voice_activation_slider.png` width.
 const METER_WIDTH: f32 = 226.0;
 /// SVC's list screens: a 16 px header, 18 px units of list, a 32 px footer; 36 px rows.
@@ -143,6 +144,8 @@ enum Act {
     Tab(bool),
     Onboard(Step),
     Denoiser,
+    Agc,
+    Record,
     Vad,
     /// Pick push to talk or voice activation, then its screen.
     Choose(Activation),
@@ -169,6 +172,8 @@ pub enum Pending {
     FinishOnboarding(bool),
     /// Play the speaker test sound (SVC's TestSoundPlayer).
     TestSpeaker,
+    /// SVC's `toggleRecording`.
+    ToggleRecording,
 }
 
 enum Kind {
@@ -250,6 +255,11 @@ pub struct Ctx<'a> {
 impl Ctx<'_> {
     fn shared(&self) -> Option<&Shared> {
         self.session.map(|s| &*s.shared).or(self.test)
+    }
+    /// The running recording's time and disk estimate.
+    fn recording(&self) -> Option<(String, String)> {
+        let r = self.session?.shared.recorder.lock().unwrap_or_else(|e| e.into_inner());
+        r.as_ref().map(|r| (r.duration(), r.storage()))
     }
     /// Whether a channel is a player's (their volume) or other sounds (SVC's username cache test).
     pub fn is_player(&self, id: Uuid) -> bool {
@@ -620,7 +630,7 @@ impl Ui {
                 let mic = self.device_page() == Some(true);
                 let current = if mic { &c.cfg.microphone } else { &c.cfg.speaker };
                 let icon = if mic { "microphone_button" } else { "speaker_button" };
-                std::iter::once((String::new(), tr(host, "message.voicechat.default_device", &[])))
+                std::iter::once((String::new(), tr(host, if mic { "message.voicechat.default_microphone" } else { "message.voicechat.default_speaker" }, &[])))
                     .chain(self.devices.iter().map(|d| (d.clone(), d.clone())))
                     .map(|(id, label)| Row { icon: Some(icon), selected: *current == id, ..row(label, RowAct::Device(id)) })
                     .collect()
@@ -707,6 +717,19 @@ impl Ui {
             tooltip: (gain > 10.0).then(|| coloured(tr(host, "message.voicechat.microphone_gain.warning", &["10"]), "red")),
             ..w(r, Kind::Slider(Slider::Gain, slider_of(cfg, Slider::Gain), tr(host, "message.voicechat.microphone_gain", &[&gain.to_string()]), if gain > 10.0 { RED } else { WHITE }), Act::None, true, None)
         };
+        // SVC's AgcButton (80 wide) beside the gain slider, which it greys while Auto.
+        let gain_row = |[x, y, ww, h]: [f32; 4]| {
+            let auto = tr(host, "message.voicechat.gain.auto", &[]);
+            let label = if cfg.automatic_gain_control {
+                Text::literal(tr(host, "message.voicechat.gain", &[&auto]))
+            } else {
+                coloured(tr(host, "message.voicechat.gain", &[&tr(host, "message.voicechat.gain.manual", &[])]), "red")
+            };
+            let warning = (!cfg.automatic_gain_control).then(|| coloured(tr(host, "message.voicechat.gain.manual.warning", &[]), "red"));
+            let mut slider = gain_slider([x + 81.0, y, ww - 81.0, h]);
+            slider.active = !cfg.automatic_gain_control;
+            vec![Widget { tooltip: warning, ..w([x, y, 80.0, h], Kind::Label(label), Act::Agc, true, None) }, slider]
+        };
         let denoiser = |r| w(r, Kind::Button(tr(host, "message.voicechat.denoiser", &[&on_off_word("message.voicechat.denoiser", cfg.denoiser)])), Act::Denoiser, true, None);
         let testing = c.shared().is_some_and(|s| s.mic_test.load(Relaxed));
         // SVC: `client == null || client.getSoundManager() != null`.
@@ -746,14 +769,20 @@ impl Ui {
             Page::Main => {
                 let y = t + ys - 26.0;
                 let groups = c.groups_enabled && c.session.is_some();
-                vec![
+                let recording = c.recording().is_some();
+                let record = c.session.filter(|s| recording || s.init.allow_recording).map(|_| {
+                    let tip = tr(host, if recording { "message.voicechat.recording.enabled" } else { "message.voicechat.recording.disabled" }, &[]);
+                    w([l + xs - 48.0, y, 20.0, 20.0], Kind::Icon("record_button", recording), Act::Record, true, Some(tip))
+                });
+                record.into_iter().chain([
                     mute(l + 6.0, y),
                     disable(l + 28.0, y),
                     w([l + 50.0, y, 20.0, 20.0], Kind::Icon("adjust_volumes", false), Act::Volumes, true, Some(tr(host, "message.voicechat.adjust_volumes", &[]))),
                     w([l + xs - 26.0, y, 20.0, 20.0], Kind::Icon("hide_button", cfg.hide_icons), Act::Hide, true, on_off("message.voicechat.hide_icons", cfg.hide_icons)),
                     w([l + 6.0, t + 21.0, 75.0, 20.0], Kind::Button(tr(host, "message.voicechat.settings", &[])), Act::Settings, true, None),
                     w([l + xs - 80.0, t + 21.0, 75.0, 20.0], Kind::Button(tr(host, "message.voicechat.group", &[])), Act::Groups, groups, None),
-                ]
+                ])
+                .collect()
             }
             Page::Settings => {
                 let (x, width) = (l + 10.0, 228.0);
@@ -761,7 +790,6 @@ impl Ui {
                 let pct = format!("{}%", (cfg.voice_chat_volume * 100.0).round());
                 let mut out = vec![
                     w([x, row(0.0), width, 20.0], Kind::Slider(Slider::Volume, slider_of(cfg, Slider::Volume), tr(host, "message.voicechat.voice_chat_volume", &[&pct]), WHITE), Act::None, true, None),
-                    gain_slider([x, row(1.0), width, 20.0]),
                     denoiser([x, row(2.0), width, 20.0]),
                     mic_test([x, row(3.0), 20.0, 20.0]),
                     w(
@@ -772,6 +800,7 @@ impl Ui {
                         None,
                     ),
                 ];
+                out.extend(gain_row([x, row(1.0), width, 20.0]));
                 if voice {
                     out.push(vad([x, row(4.0), width, 20.0]));
                 } else {
@@ -844,17 +873,18 @@ impl Ui {
                     ],
                     Step::Ptt => vec![w([l + 40.0, ptt_button_y(t, ys), xs - 80.0, 20.0], Kind::Label(ptt_label()), Act::Ptt, true, None), back(false), next],
                     Step::Voice => {
-                        // SVC's VoiceActivationOnboardingScreen; no AGC button, as SVC without Speex.
+                        // SVC's VoiceActivationOnboardingScreen.
                         let b = t + ys - 16.0 - 20.0 - 15.0;
-                        vec![
-                            gain_slider([l, b - 66.0, xs - 1.0, 20.0]),
+                        let mut out = gain_row([l, b - 66.0, xs - 1.0, 20.0]);
+                        out.extend([
                             denoiser([l, b - 44.0, xs, 20.0]),
                             vad([l + 22.0, b - 22.0, xs - 22.0, 20.0]),
                             mic_test([l, b - 22.0, 20.0, 20.0]),
                             threshold_slider([l, b, xs, 20.0], !cfg.vad),
                             back(false),
                             next,
-                        ]
+                        ]);
+                        out
                     }
                     Step::Final => vec![back(false), positive("message.voicechat.onboarding.final.finish_setup", Act::Finish)],
                 }
@@ -922,7 +952,7 @@ impl Ui {
                 let title = c.group.and_then(|g| c.groups.get(&g)).map_or_else(|| tr(host, "gui.voicechat.group.title", &[]), |g| group_title(host, g));
                 centred(draw, &title, 5.0);
             }
-            Page::Devices { mic } => centred(draw, &tr(host, if mic { "message.voicechat.select_microphone" } else { "message.voicechat.select_speaker" }, &[]), 5.0),
+            Page::Devices { mic } => centred(draw, &tr(host, if mic { "gui.voicechat.select_microphone.title" } else { "gui.voicechat.select_speaker.title" }, &[]), 5.0),
             Page::Volumes { .. } => {
                 centred(draw, &tr(host, "gui.voicechat.adjust_volume.title", &[]), 5.0);
                 if self.field_value(self.search_field).is_empty() && self.fields.focused() != self.search_field {
@@ -998,6 +1028,16 @@ impl Ui {
             }
             if hovered && let Some(t) = wd.tooltip {
                 tooltip = vec![t];
+            }
+        }
+        // SVC's recording time between the buttons, with the disk estimate on hover.
+        if let (Page::Main, Some((time, storage))) = (self.page, c.recording()) {
+            let (o, [w, h], _) = self.layout();
+            let area = [o[0] + 72.0, o[1] + h - 26.0, w - 122.0, 20.0];
+            let tw = draw.text_width(&time);
+            draw.text(&time, [area[0] + ((area[2] - tw) / 2.0).floor(), area[1] + 6.0], DARK_RED, false);
+            if over(area, mouse) {
+                tooltip = vec![Text::literal(tr(host, "message.voicechat.storage_size", &[&storage]))];
             }
         }
         if !tooltip.is_empty() {
@@ -1386,6 +1426,11 @@ impl Ui {
             Act::Denoiser => {
                 cfg.denoiser = !cfg.denoiser;
                 cfg.save("denoiser", cfg.denoiser);
+            }
+            Act::Record => self.pending.push(Pending::ToggleRecording),
+            Act::Agc => {
+                cfg.automatic_gain_control = !cfg.automatic_gain_control;
+                cfg.save("automatic_gain_control", cfg.automatic_gain_control);
             }
             Act::Vad => {
                 cfg.vad = !cfg.vad;

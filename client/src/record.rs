@@ -1,0 +1,211 @@
+//! SVC's AudioRecorder: one 320 kbps stereo MP3 per player, with silence filling the gaps
+//! between sentences so every file shares the session's timeline.
+
+use crate::audio::RATE;
+use rusty_mp3::{Mp3Encoder, Mp3EncoderConfig};
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+
+const BITRATE: u32 = 320;
+
+enum Msg {
+    /// A player's stereo audio, interleaved, heard `at` after the session started.
+    Chunk(Uuid, std::time::Duration, Vec<f32>),
+    Finish(Sender<Result<(), String>>),
+}
+
+pub struct Recorder {
+    pub dir: PathBuf,
+    start: Instant,
+    tx: Sender<Msg>,
+    /// Player names for the file names; the game thread keeps it filled.
+    pub names: Arc<Mutex<HashMap<Uuid, String>>>,
+    players: Arc<AtomicUsize>,
+}
+
+impl Recorder {
+    /// SVC's `AudioRecorder.create`: `<destination or instance>/voicechat_recordings/<time>`.
+    pub fn start(instance: &Path, destination: &str) -> std::io::Result<Self> {
+        let base = if destination.trim().is_empty() { instance.join("voicechat_recordings") } else { PathBuf::from(destination.trim()) };
+        let dir = base.join(folder_name(SystemTime::now()));
+        std::fs::create_dir_all(&dir)?;
+        let (tx, rx) = mpsc::channel();
+        let names: Arc<Mutex<HashMap<Uuid, String>>> = Arc::default();
+        let players: Arc<AtomicUsize> = Arc::default();
+        let (d, n, p) = (dir.clone(), names.clone(), players.clone());
+        std::thread::Builder::new().name("AudioRecorderThread".into()).spawn(move || write_session(rx, &d, &n, &p))?;
+        Ok(Self { dir, start: Instant::now(), tx, names, players })
+    }
+
+    /// Queues mono audio as a centred stereo chunk (the own microphone).
+    pub fn mono(&self, id: Uuid, pcm: &[f32]) {
+        self.stereo(id, pcm, [1.0; 2]);
+    }
+
+    /// Queues mono audio panned by `gain` (another player, as it plays).
+    pub fn stereo(&self, id: Uuid, pcm: &[f32], gain: [f32; 2]) {
+        let data = pcm.iter().flat_map(|s| [s * gain[0], s * gain[1]]).collect();
+        let _ = self.tx.send(Msg::Chunk(id, self.start.elapsed(), data));
+    }
+
+    /// Writes out every file; the answer comes once they are on disk.
+    pub fn finish(self) -> Receiver<Result<(), String>> {
+        let (tx, rx) = mpsc::channel();
+        let _ = self.tx.send(Msg::Finish(tx));
+        rx
+    }
+
+    /// SVC's `getDuration`: `H:mm:ss`.
+    pub fn duration(&self) -> String {
+        let s = self.start.elapsed().as_secs();
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    }
+
+    /// SVC's `getStorage`: the bitrate times the time times the players, as Apache's
+    /// `byteCountToDisplaySize` prints it.
+    pub fn storage(&self) -> String {
+        let size = self.start.elapsed().as_secs() * BITRATE as u64 * 1000 / 8 * self.players.load(Relaxed) as u64;
+        match size {
+            s if s >= 1 << 30 => format!("{} GB", s >> 30),
+            s if s >= 1 << 20 => format!("{} MB", s >> 20),
+            s if s >= 1 << 10 => format!("{} KB", s >> 10),
+            s => format!("{s} bytes"),
+        }
+    }
+}
+
+struct Track {
+    enc: Mp3Encoder,
+    file: File,
+    /// Samples per channel written so far.
+    pos: u64,
+}
+
+fn write_session(rx: Receiver<Msg>, dir: &Path, names: &Mutex<HashMap<Uuid, String>>, players: &AtomicUsize) {
+    let mut tracks: HashMap<Uuid, Track> = HashMap::new();
+    let mut error = None;
+    let done = loop {
+        match rx.recv() {
+            Ok(Msg::Chunk(id, at, data)) => {
+                if error.is_some() {
+                    continue;
+                }
+                if let Err(e) = append(&mut tracks, dir, names, id, at, &data) {
+                    log::error!("Failed to record audio: {e}");
+                    error = Some(e);
+                }
+                players.store(tracks.len(), Relaxed);
+            }
+            Ok(Msg::Finish(done)) => break Some(done),
+            Err(_) => break None,
+        }
+    };
+    for t in tracks.values_mut() {
+        t.enc.finish();
+        let tag = t.enc.lame_tag_frame().map(<[u8]>::to_vec);
+        let result = drain(t).and_then(|()| match tag {
+            // The Info tag frame, complete only now, over the first frame (gapless playback).
+            Some(tag) => t.file.seek(SeekFrom::Start(0)).and_then(|_| t.file.write_all(&tag)).map_err(|e| e.to_string()),
+            None => Ok(()),
+        });
+        if let Err(e) = result {
+            error.get_or_insert(e);
+        }
+    }
+    if let Some(done) = done {
+        let _ = done.send(error.map_or(Ok(()), Err));
+    }
+}
+
+fn append(tracks: &mut HashMap<Uuid, Track>, dir: &Path, names: &Mutex<HashMap<Uuid, String>>, id: Uuid, at: std::time::Duration, data: &[f32]) -> Result<(), String> {
+    if !tracks.contains_key(&id) {
+        let name = names.lock().unwrap_or_else(|e| e.into_inner()).get(&id).filter(|n| !n.trim().is_empty()).cloned().unwrap_or_else(|| format!("system-{id}"));
+        let file = File::create_new(dir.join(format!("{}.mp3", file_name(&name)))).map_err(|e| e.to_string())?;
+        let enc = Mp3Encoder::new(Mp3EncoderConfig { bitrate_kbps: BITRATE, vbr_quality: None });
+        tracks.insert(id, Track { enc, file, pos: 0 });
+    }
+    let t = tracks.get_mut(&id).expect("inserted above");
+    let at = (at.as_secs_f64() * RATE as f64) as i64;
+    let mut data = data;
+    let gap = at - t.pos as i64;
+    if gap < -(RATE as i64 / 10) {
+        // More than 100 ms over what is already written: cut the overlap (SVC does the same).
+        data = &data[((-gap) as usize * 2).min(data.len())..];
+    } else if gap > 0 {
+        // Silence in ten second pieces, as SVC writes it.
+        let mut left = gap as usize;
+        let ten = vec![0f32; RATE as usize * 10 * 2];
+        while left > 0 {
+            let n = left.min(RATE as usize * 10);
+            t.enc.push_pcm_f32(&ten[..n * 2], 2, RATE).map_err(|e| format!("{e:?}"))?;
+            left -= n;
+        }
+        t.pos += gap as u64;
+    }
+    t.enc.push_pcm_f32(data, 2, RATE).map_err(|e| format!("{e:?}"))?;
+    t.pos += data.len() as u64 / 2;
+    drain(t)
+}
+
+fn drain(t: &mut Track) -> Result<(), String> {
+    while let Ok(packet) = t.enc.next_packet() {
+        t.file.write_all(&packet).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// SVC's `RECORDING_FILE_REPLACE_REGEX`: anything but letters, digits, `-`, `_` and spaces becomes `_`.
+fn file_name(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' ') { c } else { '_' }).collect()
+}
+
+/// SVC's folder name, `yyyy-MM-dd-HH-mm-ss-SSS`.
+/// shortcut: UTC, as std has no time zones; use the local zone if users ask.
+fn folder_name(now: SystemTime) -> String {
+    let ms = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+    let (days, rem) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
+    // Howard Hinnant's days-to-civil.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}-{:02}-{:02}-{:02}-{:03}", rem / 3_600_000, rem / 60_000 % 60, rem / 1000 % 60, rem % 1000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_dates_and_a_session_with_a_gap() {
+        assert_eq!(file_name("Steve.Jr/ä"), "Steve_Jr__");
+        assert_eq!(folder_name(UNIX_EPOCH + std::time::Duration::from_millis(1_766_059_445_123)), "2025-12-18-12-04-05-123");
+        let dir = std::env::temp_dir().join(format!("vc-rec-{}", std::process::id()));
+        let r = Recorder::start(&dir, "").unwrap();
+        let id = Uuid::from_u128(7);
+        r.names.lock().unwrap().insert(id, "Alex".into());
+        let tone: Vec<f32> = (0..960).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
+        r.mono(id, &tone);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        r.stereo(id, &tone, [0.2, 0.8]);
+        let out = r.dir.clone();
+        r.finish().recv().unwrap().unwrap();
+        let mp3 = std::fs::read(out.join("Alex.mp3")).unwrap();
+        // Frame sync at the start, and at least the 300 ms gap of audio: 320 kbps is 40 kB/s.
+        assert_eq!((mp3[0], mp3[1] & 0xE0), (0xFF, 0xE0));
+        assert!(mp3.len() > 12_000, "{}", mp3.len());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

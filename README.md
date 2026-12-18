@@ -92,6 +92,8 @@ Without the server mod the voice chat screen says *No speaker available* (the Ja
 - **Keys** (Options > Controls > Voice chat): push to talk and whisper (unbound, as in SVC), mute microphone (M), turn voice chat off or on (N). Mute and off are saved and sent to the server.
 - **HUD and head icons:** see [Icons and textures](#icons-and-textures).
 - **Singleplayer and LAN:** with the server mod installed in the same instance, the voice server runs inside your game, as SVC's does: on a free UDP port, listening on every address, unless `run_local_server` is off.
+- **Gain:** SVC's Gain: Auto / Manual button beside the microphone slider (settings and the voice activation setup). Auto is automatic gain control.
+- **Recording:** the record button on the main screen (when the server allows recording) and the Toggle Recording key write one 320 kbps stereo MP3 per player to `voicechat_recordings/<time>/` (or `recording_destination`), lined up on one timeline, with the running time and disk estimate between the buttons.
 - **First-run setup:** SVC's onboarding screens (introduction, skip, speaker, microphone, push to talk or voice activation, finish), shown by any voice chat key until done, with SVC's chat hint on joining. Ctrl+Alt+V starts it again.
 - **Config:** `config/voicechat/voicechat-client.properties`, with all of SVC's keys and defaults (including `mute_on_join`, `show_nametag_icons`, `show_hud_icons`, `show_fake_players_disconnected`). Comments are ours.
 - **Light on the CPU:** RNNoise costs about 81 µs per 20 ms frame and runs only for frames that can be heard. The device check takes about 6 ms once a second, on the audio thread.
@@ -138,6 +140,7 @@ Toggle buttons use a 2x2 sheet: top left off, top right on, bottom left greyed o
 | <img src="docs/icons/buttons/microphone_button.png" width="72"> | `icons/microphone_button` | Mute button in the menu and group screen, and the mic test button |
 | <img src="docs/icons/buttons/speaker_button.png" width="72"> | `icons/speaker_button` | Turn voice chat off or on; also the speaker test-sound button |
 | <img src="docs/icons/buttons/hide_button.png" width="72"> | `icons/hide_button` | Hide icons |
+| <img src="docs/icons/buttons/record_button.png" width="72"> | `icons/record_button` | Record (off, recording, unavailable) |
 | <img src="docs/icons/buttons/group_hud_button.png" width="72"> | `icons/group_hud_button` | Show the group HUD |
 | <img src="docs/icons/buttons/adjust_volumes.png" width="40"> | `icons/adjust_volumes` | Opens the volumes screen |
 | <img src="docs/icons/buttons/leave.png" width="40"> | `icons/leave` | Leave your group |
@@ -179,8 +182,9 @@ With `backwards_compatibility=true` in `voicechat-server.properties` (off by def
 
 **Client:**
 
-- **Recording** (`recording_destination`, `recording_quality`): SVC writes MP3 through the LAME C library, and a Horizon mod can't add a native C library.
-- **Automatic gain control:** SVC's comes from the Speex C library. SVC hides the AGC button without Speex, and so do we; the mic boost slider is used instead.
+- **Recording quality** (`recording_quality`): SVC passes it to LAME. Recordings here use the pure-Rust `rusty_mp3` encoder at SVC's fixed 320 kbps, so the setting does nothing. Recording folders are named in UTC time.
+- **Automatic gain control** matches SVC's limits (up 12 dB/s on clear speech you're sending, down 40 dB/s, at most +30 dB) but levels on the frame's RMS, not Speex's own loudness measure, so it can sound slightly different.
+- **Saved-recording link:** SVC's chat link opens the folder; Horizon text can't open files, so clicking copies the path.
 - **The Alt+V debug overlay.**
 - **Kept only so the file matches SVC's:** `java_microphone_implementation`, `use_natives`, `macos_check_microphone_permission`, `freecam_mode` (Horizon has no freecam mods).
 - **Name tag details:** the head icon sits at a standing player's height (the hook doesn't say when a player crouches), and isn't drawn again see-through behind walls.

@@ -64,7 +64,7 @@ fn spoken_audio_reaches_the_other_client() {
     }
     server.tick(&mut game, vec![snap(a, 0.0), snap(b, 10.0)], 1);
 
-    let mic = MicSettings { muted: false, disabled: false, activation: Activation::Voice, threshold_db: -50.0, voice_deactivation_delay: 0, ptt_deactivation_delay: 0, gain_db: 0.0, output_buffer: 2, packet_threshold: 3, denoise: false, vad: false };
+    let mic = MicSettings { muted: false, disabled: false, activation: Activation::Voice, threshold_db: -50.0, voice_deactivation_delay: 0, ptt_deactivation_delay: 0, gain_db: 0.0, output_buffer: 2, packet_threshold: 3, denoise: false, vad: false, agc: false };
     let connect = |game: &mut FakeGame, me: Uuid| {
         let req = ToServer::RequestSecret { compatibility_version: COMPATIBILITY_VERSION };
         server.on_payload(game, me, req.channel(), &req.encode());

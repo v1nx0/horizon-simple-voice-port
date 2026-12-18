@@ -2,6 +2,7 @@ pub mod audio;
 pub mod config;
 pub mod props;
 pub mod proto;
+pub mod record;
 pub mod screen;
 pub mod secret;
 pub mod voice;

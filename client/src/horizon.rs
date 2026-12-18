@@ -50,9 +50,70 @@ struct Client {
     categories: HashMap<String, VolumeCategory>,
     /// The settings' mic test while there's no voice connection, with its own audio devices.
     mic_test: Option<(MicTest, Audio)>,
+    /// A stopped recording still being written: its folder, and the writer's answer.
+    saving: Option<(std::path::PathBuf, std::sync::mpsc::Receiver<Result<(), String>>)>,
 }
 
 impl Client {
+    /// SVC's `ClientVoicechat.setRecording`, flipped.
+    fn toggle_recording(&mut self, host: &mut dyn ClientHost) {
+        let destination = self.config(host).recording_destination.clone();
+        let Some(s) = &self.session else { return };
+        let mut slot = s.shared.recorder.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = slot.take() {
+            drop(slot);
+            overlay_coloured(host, "message.voicechat.recording_stopped", "dark_red");
+            let text = mod_api::Text::literal(crate::screen::tr(&*host, "message.voicechat.processing_recording_session", &[]));
+            chat(host, text);
+            self.saving = Some((r.dir.clone(), r.finish()));
+        } else if !s.init.allow_recording {
+            drop(slot);
+            overlay(host, "message.voicechat.recording_disabled");
+        } else {
+            match crate::record::Recorder::start(&host.instance_dir(), &destination) {
+                Ok(r) => {
+                    *slot = Some(r);
+                    drop(slot);
+                    overlay_coloured(host, "message.voicechat.recording_started", "dark_red");
+                }
+                Err(e) => {
+                    drop(slot);
+                    let text = mod_api::Text::literal(crate::screen::tr(&*host, "message.voicechat.save_session_failed", &[&e.to_string()]));
+                    chat(host, text);
+                }
+            }
+        }
+    }
+
+    /// Keeps the recording's player names current, and reports a finished save.
+    fn poll_recording(&mut self, host: &mut dyn ClientHost) {
+        if let Some(r) = self.session.as_ref().and_then(|s| s.shared.recorder.lock().ok()).as_deref().and_then(Option::as_ref) {
+            let mut names = r.names.lock().unwrap_or_else(|e| e.into_inner());
+            for s in self.states.values() {
+                names.entry(s.uuid).or_insert_with(|| s.name.clone());
+            }
+        }
+        let Some((dir, rx)) = &self.saving else { return };
+        let msg = match rx.try_recv() {
+            Ok(Ok(())) => {
+                let path = dir.display().to_string();
+                let mut style = mod_api::text::TextStyle::default();
+                style.color = Some("gray".into());
+                style.underlined = Some(true);
+                style.click = Some(mod_api::text::TextClick::CopyToClipboard(path.clone()));
+                style.hover = Some(mod_api::text::TextHover::Text(Box::new(mod_api::Text::literal(crate::screen::tr(&*host, "message.voicechat.open_folder", &[])))));
+                let template = crate::screen::tr(&*host, "message.voicechat.save_session", &[]);
+                let (before, after) = template.split_once("%s").unwrap_or((&template, ""));
+                mod_api::Text::literal(before.to_owned()).append(mod_api::Text::literal(path).with_style(style)).append(mod_api::Text::literal(after.to_owned()))
+            }
+            Ok(Err(e)) => mod_api::Text::literal(crate::screen::tr(&*host, "message.voicechat.save_session_failed", &[&e])),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => mod_api::Text::literal(crate::screen::tr(&*host, "message.voicechat.save_session_failed", &["?"])),
+        };
+        self.saving = None;
+        chat(host, msg);
+    }
+
     fn stop(&mut self) {
         self.audio = None;
         if let Some(s) = self.session.take() {
@@ -125,6 +186,7 @@ impl Client {
             packet_threshold: c.audio_packet_threshold as usize,
             denoise: c.denoiser,
             vad: c.vad,
+            agc: c.automatic_gain_control,
         })
     }
 }
@@ -167,8 +229,17 @@ fn held(host: &dyn ClientHost, id: &str) -> bool {
 
 /// A message over the hotbar, as SVC's `sendOverlayMessage`.
 fn overlay(host: &mut dyn ClientHost, key: &str) {
+    overlay_coloured(host, key, "white");
+}
+
+fn overlay_coloured(host: &mut dyn ClientHost, key: &str, colour: &str) {
     let text = crate::screen::tr(&*host, key, &[]);
-    let _ = host.show_action_bar(crate::screen::coloured(text, "white"));
+    let _ = host.show_action_bar(crate::screen::coloured(text, colour));
+}
+
+/// SVC's `ChatUtils.sendPlayerMessage`: a client-side chat line.
+fn chat(host: &mut dyn ClientHost, msg: mod_api::Text) {
+    let _ = host.chat_line(msg);
 }
 
 fn send(host: &mut dyn ClientHost, p: &ToServer) {
@@ -278,6 +349,7 @@ impl Hooks for VoicechatClientMod {
             ("voice_chat_settings", "key.keyboard.unknown"),
             ("voice_chat_group", "key.keyboard.unknown"),
             ("voice_chat_adjust_volumes", "key.keyboard.unknown"),
+            ("voice_chat_toggle_recording", "key.keyboard.unknown"),
         ] {
             r.register_key_mapping(
                 KeyRegistration::new(id, key).label(&format!("key.{id}")).modifiers(ClientModifiers::default()).category("key.category.voicechat.voicechat").context(KeyConflictContext::InGame),
@@ -417,7 +489,7 @@ impl Hooks for VoicechatClientMod {
             let onboarding = !c.config(host).onboarding_finished;
             if onboarding {
                 let mut any = keys.iter().any(|k| k.0);
-                for id in ["push_to_talk", "whisper", "voice_chat", "voice_chat_settings", "voice_chat_group", "voice_chat_adjust_volumes"] {
+                for id in ["push_to_talk", "whisper", "voice_chat", "voice_chat_settings", "voice_chat_group", "voice_chat_adjust_volumes", "voice_chat_toggle_recording"] {
                     while host.consume_click(MOD_ID, id) {
                         any = true;
                     }
@@ -492,6 +564,10 @@ impl Hooks for VoicechatClientMod {
             let mut toggle_test = false;
             let mut finish = None;
             let mut test_speaker = false;
+            let mut toggle_recording = false;
+            while host.consume_click(MOD_ID, "voice_chat_toggle_recording") {
+                toggle_recording = !onboarding;
+            }
             if let Some(ui) = &mut c.ui {
                 for p in std::mem::take(&mut ui.pending) {
                     match p {
@@ -505,6 +581,7 @@ impl Hooks for VoicechatClientMod {
                         Pending::MicTest => toggle_test = true,
                         Pending::FinishOnboarding(open_menu) => finish = Some(open_menu),
                         Pending::TestSpeaker => test_speaker = true,
+                        Pending::ToggleRecording => toggle_recording = true,
                     }
                 }
                 if host.mod_screen() != Some(MOD_ID) {
@@ -516,6 +593,10 @@ impl Hooks for VoicechatClientMod {
                     c.mic_test = None;
                 }
             }
+            if toggle_recording {
+                c.toggle_recording(host);
+            }
+            c.poll_recording(host);
             if let Some(open_menu) = finish {
                 // SVC's finishOnboarding: muted for voice activation, not deafened, done.
                 let cfg = c.config(host);

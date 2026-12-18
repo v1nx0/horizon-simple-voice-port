@@ -76,6 +76,10 @@ impl Mixer {
             s.gain = gain;
         }
     }
+    /// A voice's current stereo gain (what a recording of it should hear).
+    pub fn gain(&self, id: Uuid) -> [f32; 2] {
+        self.sources.get(&id).map_or([1.0; 2], |s| s.gain)
+    }
     /// Queues a whole sound at once, past the voice buffer's cap (the speaker test).
     pub fn play(&mut self, id: Uuid, pcm: &[f32]) {
         self.sources.entry(id).or_insert_with(|| Source { buf: VecDeque::new(), gain: [1.0; 2], playing: false }).buf.extend(pcm);
