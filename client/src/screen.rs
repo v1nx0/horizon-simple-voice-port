@@ -1602,8 +1602,8 @@ impl Ui {
 }
 
 /// A member's icon as SVC draws it in a 10x10 cell scaled by `scale`: the talk outline (a white
-/// ring one cell unit thick round the cell), the face at (1,1) 8x8, and the speaker-off badge in
-/// the face's bottom-right corner.
+/// ring one cell unit thick round the cell), the face at (1,1) 8x8, and the speaker-off badge on
+/// the face's top-left corner.
 fn member_icon(draw: &mut dyn DrawContext, id: Uuid, name: &str, at: [f32; 2], scale: f32, talking: bool, deafened: bool) {
     let [x, y] = at;
     let face = [(x + scale).round(), (y + scale).round(), (8.0 * scale).round(), (8.0 * scale).round()];
@@ -1619,12 +1619,9 @@ fn member_icon(draw: &mut dyn DrawContext, id: Uuid, name: &str, at: [f32; 2], s
     }
     head(draw, id, name, face);
     if deafened {
-        // A tiny 9x9 speaker-off badge on the face's top-right corner, one badge pixel past its
-        // edge, at a whole-pixel scale so it stays sharp.
-        let k = (face[2] / 16.0).floor().max(1.0);
-        let size = 9.0 * k;
-        let at = [face[0] + face[2] - size + k, face[1] - k];
-        draw.sprite(&icon_sprite("speaker_small_off"), [0.0, 0.0, 9.0, 9.0], [at[0], at[1], size, size], None);
+        // SVC: the 9x9 speaker-off badge at half a cell unit per pixel, on the face's top-left corner.
+        let size = (4.5 * scale).round().max(5.0);
+        draw.sprite(&icon_sprite("speaker_small_off"), [0.0, 0.0, 9.0, 9.0], [face[0], face[1], size, size], None);
     }
 }
 
