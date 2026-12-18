@@ -28,6 +28,8 @@ struct Client {
     audio: Option<Audio>,
     /// The secret was asked for in this world.
     requested: bool,
+    /// The last secret request and how many were sent: a proxy can drop the first.
+    last_request: Option<(std::time::Instant, u8)>,
     /// The speaker test playing, with its own speaker when there's no voice connection.
     test_sound: Option<(Option<Audio>, std::time::Instant)>,
     /// When we joined this world: the HUD shows "disconnected" only after SVC's 5 s start-up.
@@ -127,6 +129,7 @@ impl Client {
     fn reset(&mut self) {
         self.stop();
         self.requested = false;
+        self.last_request = None;
         self.joined_at = None;
         self.server_has_voice = false;
         self.groups.clear();
@@ -211,6 +214,18 @@ fn start_mic_test(c: &mut Client) -> Option<(MicTest, Audio)> {
 
 /// A raw plugin-channel message, as a vanilla `custom_payload` packet: SVC's channels are plain
 /// plugin channels on any server (Paper, Fabric or Horizon), not Horizon-negotiated payloads.
+const SECRET_TRIES: u8 = 6;
+const SECRET_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Tells the server which channels we listen on (as Fabric and Paper clients do), then asks for the secret.
+fn request_secret(host: &mut dyn ClientHost, c: &mut Client, n: u8) {
+    let names: Vec<&str> = channel::TO_SERVER.iter().chain(channel::TO_CLIENT.iter()).copied().collect();
+    send_raw(host, "minecraft:register", names.join("\0").as_bytes());
+    send(host, &ToServer::RequestSecret { compatibility_version: COMPATIBILITY_VERSION });
+    c.last_request = Some((std::time::Instant::now(), n));
+    log::info!("Asked the server for the voice chat secret ({n}/{SECRET_TRIES}, compatibility version {COMPATIBILITY_VERSION})");
+}
+
 fn send_raw(host: &mut dyn ClientHost, channel: &str, data: &[u8]) {
     let mut body = crate::proto::Writer::default();
     body.utf(channel, 32767).raw(data);
@@ -292,6 +307,7 @@ impl log::Log for StderrLogger {
 /// `voicechat:secret`: the server has voice chat; open the UDP session to it.
 fn on_secret(host: &mut dyn ClientHost, data: &[u8]) {
     let Ok(init) = InitData::decode(data) else { return log::warn!("Unreadable voice chat secret packet") };
+    log::info!("Got the voice chat secret: voice server port {}", init.server_port);
     let game_host = host.client_session().client_server().and_then(|s| s.address).unwrap_or_else(|| "127.0.0.1".into());
     let (voice_host, port) = init.voice_address(split_host_port(&game_host).0);
     with_client(|c| {
@@ -497,10 +513,11 @@ impl Hooks for VoicechatClientMod {
                         .append(mod_api::Text::literal(after));
                     let _ = host.chat_line(line);
                 }
-                // Tell the server which channels we listen on, as Fabric and Paper clients do.
-                let names: Vec<&str> = channel::TO_SERVER.iter().chain(channel::TO_CLIENT.iter()).copied().collect();
-                send_raw(host, "minecraft:register", names.join("\0").as_bytes());
-                send(host, &ToServer::RequestSecret { compatibility_version: COMPATIBILITY_VERSION });
+                request_secret(host, c, 1);
+            } else if let Some((_, n)) = c.last_request.filter(|(at, n)| !c.server_has_voice && *n < SECRET_TRIES && at.elapsed() >= SECRET_RETRY) {
+                // A proxy (Velocity, BungeeCord) may still be moving us to the game server when the
+                // first request goes out, and the answer never comes: ask again a few times.
+                request_secret(host, c, n + 1);
             }
             let mut changed = false;
             // Clicks also count auto-repeats; a press counts once, a tap shorter than a tick included.
