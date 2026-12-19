@@ -546,10 +546,16 @@ impl Hooks for VoicechatClientMod {
             }
             return;
         }
-        // The server sends states, groups and categories (just before the secret, too) only once it
-        // accepted a request, in that request's version.
-        let version = with_client(|c| if c.asked_version == 0 { COMPATIBILITY_VERSION } else { c.asked_version });
-        let decoded = FromServer::decode(&p.channel, &p.data, version);
+        // After the secret, its format says the version. Before it, the server sends states, groups
+        // and categories in the version it accepted, which is the one asked, except that some 2.6
+        // servers (Donut SMP) accept a request as 21 and still send 2.6's format.
+        let version = with_client(|c| match (c.legacy, c.asked_version) {
+            (true, _) => c.answered_version.unwrap_or(20).min(20),
+            (false, 0) => COMPATIBILITY_VERSION,
+            (false, asked) => asked,
+        });
+        let decoded = FromServer::decode(&p.channel, &p.data, version)
+            .or_else(|e| if version == COMPATIBILITY_VERSION { FromServer::decode(&p.channel, &p.data, 20) } else { Err(e) });
         let msg = match decoded {
             Ok(Some(m)) => m,
             Ok(None) => return,

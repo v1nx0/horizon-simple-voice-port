@@ -825,6 +825,16 @@ mod legacy_tests {
         assert_eq!(VoicePacket::decode(&[0x6]), Ok(VoicePacket::AuthenticateAck { nonce: [0; 16] }));
     }
 
+    /// A 2.6 state as Donut SMP sent it after accepting a request as 21: unreadable as 21, whole as 20.
+    #[test]
+    fn reads_donut_2_6_state() {
+        let hex = "000063ef0dc13f51424fb00fa170f8bfa38a0f4472656172696573744265617232380121c43b8af831470e9623046871c123f8";
+        let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        assert!(FromServer::decode(channel::PLAYER_STATE, &bytes, 21).is_err());
+        let Ok(Some(FromServer::PlayerState(s))) = FromServer::decode(channel::PLAYER_STATE, &bytes, 20) else { panic!() };
+        assert_eq!((s.name.as_str(), s.disconnected, s.group.is_some()), ("DreariestBear28", false, true));
+    }
+
     /// Protocol 18 (SVC 2.5.x): its own state channels and categories without translation keys.
     #[test]
     fn reads_protocol_18() {
