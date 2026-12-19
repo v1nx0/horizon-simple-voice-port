@@ -1634,37 +1634,50 @@ fn member_icon(draw: &mut dyn DrawContext, id: Uuid, name: &str, at: [f32; 2], s
 
 /// SVC's group HUD (`GroupChatManager.renderIcons`): one 11-unit step per member, sorted by name,
 /// from `group_player_icon_pos` (negative counts from the far edge), scaled by `group_hud_icon_scale`.
-/// The quick player volume panel over the hotbar, drawn like a vanilla tooltip: the player's
-/// head and name, their volume, and a boss bar style 0 to 400% bar with a mark at 100%.
+/// The quick player volume panel over the hotbar, drawn like a vanilla inventory panel (light
+/// grey, bevelled, black outline with cut corners): the player's head and name, their volume,
+/// and a 0 to 400% bar in a sunken slot with a mark at 100%.
 pub fn draw_quick_volume(draw: &mut dyn DrawContext, id: Uuid, name: &str, volume: f64) {
     let [sw, sh] = draw.size();
     let percent = format!("{:.0}%", volume * 100.0);
     let (nw, pw) = (draw.text_width(name), draw.text_width(&percent));
-    // The content area; vanilla's tooltip sprites add 12 px of frame and shadow around it.
-    let (w, h) = ((nw + pw + 28.0).max(120.0), 24.0);
-    let (x, y) = (((sw - w) / 2.0).floor(), sh - 59.0 - h);
-    let around = [x - 12.0, y - 12.0, w + 24.0, h + 24.0];
-    draw.gui_nine_slice("gui/sprites/tooltip/background", around, WHITE);
-    draw.gui_nine_slice("gui/sprites/tooltip/frame", around, WHITE);
-    head(draw, id, name, [x, y, 16.0, 16.0]);
-    draw.text(name, [x + 20.0, y + 4.0], 0xFFFF_FFFF, true);
-    // Vanilla's chat colours: yellow quieter, green louder.
-    let (colour, bar) = match volume {
-        v if v < 0.995 => (0xFFFF_FF55, "yellow"),
-        v if v > 1.005 => (0xFF55_FF55, "green"),
-        _ => (0xFFFF_FFFF, "white"),
+    let (w, h) = ((nw + pw + 40.0).max(130.0), 38.0);
+    let (x, y) = (((sw - w) / 2.0).floor(), sh - 60.0 - h);
+    // Outline, corners left out.
+    draw.fill([x + 2.0, y, w - 4.0, 1.0], 0xFF00_0000);
+    draw.fill([x + 2.0, y + h - 1.0, w - 4.0, 1.0], 0xFF00_0000);
+    draw.fill([x, y + 2.0, 1.0, h - 4.0], 0xFF00_0000);
+    draw.fill([x + w - 1.0, y + 2.0, 1.0, h - 4.0], 0xFF00_0000);
+    draw.fill([x + 1.0, y + 1.0, 1.0, 1.0], 0xFF00_0000);
+    draw.fill([x + w - 2.0, y + 1.0, 1.0, 1.0], 0xFF00_0000);
+    draw.fill([x + 1.0, y + h - 2.0, 1.0, 1.0], 0xFF00_0000);
+    draw.fill([x + w - 2.0, y + h - 2.0, 1.0, 1.0], 0xFF00_0000);
+    // Body, lit from the top left.
+    draw.fill([x + 1.0, y + 1.0, w - 2.0, h - 2.0], 0xFFC6_C6C6);
+    draw.fill([x + 2.0, y + 1.0, w - 4.0, 2.0], 0xFFFF_FFFF);
+    draw.fill([x + 1.0, y + 2.0, 2.0, h - 5.0], 0xFFFF_FFFF);
+    draw.fill([x + 3.0, y + h - 3.0, w - 5.0, 2.0], 0xFF55_5555);
+    draw.fill([x + w - 3.0, y + 3.0, 2.0, h - 5.0], 0xFF55_5555);
+    head(draw, id, name, [x + 7.0, y + 7.0, 12.0, 12.0]);
+    // Vanilla's dark panel text; the volume in its chat colours, dark enough for grey.
+    draw.text(name, [x + 23.0, y + 9.0], 0xFF40_4040, false);
+    let colour = match volume {
+        v if v < 0.995 => 0xFFB0_6000,
+        v if v > 1.005 => 0xFF00_8A00,
+        _ => 0xFF40_4040,
     };
-    draw.text(&percent, [x + w - pw, y + 4.0], colour, true);
-    let r = [x, y + 19.0, w, 5.0];
+    draw.text(&percent, [x + w - 7.0 - pw, y + 9.0], colour, false);
+    // The bar sits in a sunken slot: dark top and left, white bottom and right.
+    let slot = [x + 7.0, y + 24.0, w - 14.0, 7.0];
+    draw.fill(slot, 0xFF8B_8B8B);
+    draw.fill([slot[0], slot[1], slot[2] - 1.0, 1.0], 0xFF37_3737);
+    draw.fill([slot[0], slot[1], 1.0, slot[3] - 1.0], 0xFF37_3737);
+    draw.fill([slot[0] + 1.0, slot[1] + slot[3] - 1.0, slot[2] - 1.0, 1.0], 0xFFFF_FFFF);
+    draw.fill([slot[0] + slot[2] - 1.0, slot[1] + 1.0, 1.0, slot[3] - 1.0], 0xFFFF_FFFF);
+    let r = [slot[0] + 1.0, slot[1] + 1.0, slot[2] - 2.0, slot[3] - 2.0];
     let filled = (r[2] * (volume / MAX_VOLUME).clamp(0.0, 1.0) as f32).round();
-    // The boss bar's sprites are 182 by 5: stretched to the bar, the fill cut to the volume.
-    if !draw.sprite(&format!("gui/sprites/boss_bar/{bar}_background"), [0.0, 0.0, 182.0, 5.0], r, None) {
-        draw.fill(r, 0xFF20_2020);
-    }
-    if filled > 0.0 && !draw.sprite(&format!("gui/sprites/boss_bar/{bar}_progress"), [0.0, 0.0, 182.0 * filled / r[2], 5.0], [r[0], r[1], filled, 5.0], None) {
-        draw.fill([r[0], r[1], filled, 5.0], colour);
-    }
-    draw.fill([r[0] + (r[2] / MAX_VOLUME as f32).round(), r[1] - 1.0, 1.0, 7.0], 0xFFFF_FFFF);
+    draw.fill([r[0], r[1], filled, r[3]], colour | 0xFF00_0000);
+    draw.fill([r[0] + (r[2] / MAX_VOLUME as f32).round(), r[1], 1.0, r[3]], 0xFF20_2020);
 }
 
 pub fn draw_group_hud(draw: &mut dyn DrawContext, c: &Ctx) {
