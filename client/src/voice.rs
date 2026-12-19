@@ -323,7 +323,7 @@ impl Handle {
 
     fn send_plain(&self, plain: &[u8]) {
         let mut w = Writer::default();
-        w.u8(MAGIC_BYTE).uuid(&self.init.connection_id).byte_array(&self.secret.encrypt(plain));
+        w.u8(MAGIC_BYTE).uuid(&self.init.connection_id).byte_array(&if self.init.cbc { self.secret.encrypt_cbc(plain) } else { self.secret.encrypt(plain) });
         if let Err(e) = self.socket.send(&w.0) {
             log::debug!("Voice packet not sent: {e}");
         }
@@ -338,7 +338,7 @@ impl Handle {
             if !sh.connected.load(Relaxed) && last_try.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
                 last_try = Some(Instant::now());
                 match nonce {
-                    // Protocol 20 (SVC 2.6.x): authentication carries the player and the secret,
+                    // Protocols 17 to 20 (SVC 2.4.x to 2.6.x): authentication carries the player and the secret,
                     // and the connection check has no nonce.
                     None if self.init.legacy => {
                         let mut w = Writer::default();
@@ -355,7 +355,7 @@ impl Handle {
             if r.u8() != Ok(MAGIC_BYTE) {
                 continue;
             }
-            let Some(packet) = r.byte_array(MAX_VOICE_CHAT_PACKET_SIZE).ok().and_then(|b| self.secret.decrypt(&b)).and_then(|p| VoicePacket::decode(&p).ok()) else {
+            let Some(packet) = r.byte_array(MAX_VOICE_CHAT_PACKET_SIZE).ok().and_then(|b| if self.init.cbc { self.secret.decrypt_cbc(&b) } else { self.secret.decrypt(&b) }).and_then(|p| VoicePacket::decode(&p).ok()) else {
                 continue;
             };
             match packet {

@@ -226,13 +226,34 @@ fn start_mic_test(c: &mut Client) -> Option<(MicTest, Audio)> {
 /// plugin channels on any server (Paper, Fabric or Horizon), not Horizon-negotiated payloads.
 const SECRET_TRIES: u8 = 6;
 const SECRET_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+/// The protocols we speak, newest first: SVC 2.7, 2.6.x, 2.5.x, 2.4.x.
+const PROTOCOLS: [i32; 4] = [COMPATIBILITY_VERSION, 20, 18, 17];
+
+/// The protocol of an SVC version as its "incompatible" message names it: "2.6.x",
+/// "2.5.30" (Bukkit) or "1.20.4-2.4.32" (mods).
+fn protocol_of(version: &str) -> Option<i32> {
+    let mut parts = version.rsplit('-').next()?.split('.');
+    match (parts.next()?, parts.next()?) {
+        ("2", "7") => Some(COMPATIBILITY_VERSION),
+        ("2", "6") => Some(20),
+        ("2", "5") => Some(18),
+        ("2", "4") => Some(17),
+        _ => None,
+    }
+}
+
+/// Channels only SVC 2.4.x to 2.6.x servers use.
+const LEGACY_CHANNELS: [&str; 3] = [channel::PLAYER_STATE_V18, channel::PLAYER_STATES_V18, LEGACY_UPDATE_STATE];
+const LEGACY_UPDATE_STATE: &str = "voicechat:update_state";
 
 /// Tells the server which channels we listen on (as Fabric and Paper clients do), then asks for the secret.
 fn request_secret(host: &mut dyn ClientHost, c: &mut Client, n: u8) {
-    let names: Vec<&str> = channel::TO_SERVER.iter().chain(channel::TO_CLIENT.iter()).copied().collect();
+    // Older Bukkit servers send only on channels the client registered.
+    let names: Vec<&str> = channel::TO_SERVER.iter().chain(channel::TO_CLIENT.iter()).chain(LEGACY_CHANNELS.iter()).copied().collect();
     send_raw(host, "minecraft:register", names.join("\0").as_bytes());
-    // An SVC 2.6.x server only accepts version 20 and answers 21 with "incompatible": the first
-    // try asks as 21, every later one as 20, never back. The server makes one secret per stay and
+    // An older server answers 21 with "incompatible" naming its version, and the chat hook
+    // switches to that one. Without that, the first try asks as 21, every later one as 20
+    // (SVC 2.6.x, the most common), never back. The server makes one secret per stay and
     // ignores later requests, and SVC's proxy reads that secret by the version last asked: a 21
     // passing the proxy before a slow secret makes the proxy drop it, and voice never comes.
     let version = c.answered_version.unwrap_or(if n == 1 { COMPATIBILITY_VERSION } else { 20 });
@@ -383,8 +404,10 @@ fn set_up_hint(host: &mut dyn ClientHost) {
 }
 
 fn on_secret(host: &mut dyn ClientHost, data: &[u8]) {
-    let Ok(init) = InitData::decode(data) else { return log::warn!("Unreadable voice chat secret packet: {}", hex(data)) };
-    log::info!("Got the voice chat secret: voice server port {}{}", init.server_port, if init.legacy { " (protocol 20)" } else { "" });
+    let Ok(mut init) = InitData::decode(data) else { return log::warn!("Unreadable voice chat secret packet: {}", hex(data)) };
+    let asked = with_client(|c| c.asked_version);
+    init.cbc = init.legacy && asked < 20;
+    log::info!("Got the voice chat secret: voice server port {} (protocol {})", init.server_port, if init.legacy { asked.min(20) } else { COMPATIBILITY_VERSION });
     let game_host = host.client_session().client_server().and_then(|s| s.address).unwrap_or_else(|| "127.0.0.1".into());
     let (voice_host, port) = init.voice_address(split_host_port(&game_host).0);
     with_client(|c| {
@@ -516,16 +539,17 @@ impl Hooks for VoicechatClientMod {
         if p.channel == channel::SECRET {
             return on_secret(host, &p.data);
         }
-        if !channel::TO_CLIENT.contains(&p.channel.as_str()) {
+        if !channel::TO_CLIENT.contains(&p.channel.as_str()) && !LEGACY_CHANNELS.contains(&p.channel.as_str()) {
             if p.channel.starts_with("voicechat:") {
                 log::info!("Ignored {} packet ({} bytes)", p.channel, p.data.len());
             }
             return;
         }
-        let legacy = with_client(|c| c.legacy);
+        let version = with_client(|c| if c.legacy { c.answered_version.unwrap_or(20).min(20) } else { COMPATIBILITY_VERSION });
 
         // After a server move, states can come before the new secret says which format is used.
-        let decoded = FromServer::decode(&p.channel, &p.data, legacy).or_else(|e| if legacy { Err(e) } else { FromServer::decode(&p.channel, &p.data, true) });
+        let decoded = FromServer::decode(&p.channel, &p.data, version)
+            .or_else(|e| if version < COMPATIBILITY_VERSION { Err(e) } else { FromServer::decode(&p.channel, &p.data, 20) });
         let msg = match decoded {
             Ok(Some(m)) => m,
             Ok(None) => return,
@@ -844,8 +868,8 @@ impl Hooks for VoicechatClientMod {
                 let disabled = cfg.disabled || !cfg.onboarding_finished;
                 send(host, &ToServer::UpdateState { muted: cfg.muted, disabled });
                 if c.legacy {
-                    // SVC 2.6.x's own channel: only whether we're deafened.
-                    send_raw(host, "voicechat:update_state", &[disabled as u8]);
+                    // SVC 2.4.x to 2.6.x's own channel: only whether we're deafened.
+                    send_raw(host, LEGACY_UPDATE_STATE, &[disabled as u8]);
                 }
             }
             if cfg.disabled || !cfg.onboarding_finished {
@@ -868,20 +892,27 @@ impl Hooks for VoicechatClientMod {
     }
 
     fn client_chat_received(&self, host: &mut dyn ClientHost, event: &mut ClientChatReceivedEvent<'_>) -> Flow {
-        // An SVC 2.6.x server said our version 21 is incompatible: ask as 20 now, not in 5 s,
-        // and stay on 20 (see `request_secret`).
-        let incompatible = matches!(&event.message.content, mod_api::text::TextContent::Translatable { key, .. } if key == "message.voicechat.incompatible_version");
-        if event.system && incompatible {
-            with_client(|c| {
-                if c.server_has_voice || c.asked_version != COMPATIBILITY_VERSION {
-                    return;
-                }
-                log::info!("The server only speaks compatibility version 20");
-                c.answered_version = Some(20);
-                let n = c.last_request.map_or(0, |(_, n)| n);
-                request_secret(host, c, n + 1);
-            });
+        // An older SVC server said our version is incompatible, naming its own version: ask in
+        // its protocol now, not in 5 s, and stay on it (see `request_secret`).
+        let mod_api::text::TextContent::Translatable { key, arguments, .. } = &event.message.content else { return Flow::Continue };
+        if !event.system || key != "message.voicechat.incompatible_version" {
+            return Flow::Continue;
         }
+        let named = arguments.first().and_then(|a| match &a.content {
+            mod_api::text::TextContent::Literal(v) => protocol_of(v),
+            _ => None,
+        });
+        with_client(|c| {
+            // Unnamed: the next older protocol we speak.
+            let Some(version) = named.or_else(|| PROTOCOLS.iter().copied().find(|&v| v < c.asked_version)) else { return };
+            if c.server_has_voice || version == c.asked_version {
+                return;
+            }
+            log::info!("The server speaks compatibility version {version}");
+            c.answered_version = Some(version);
+            let n = c.last_request.map_or(0, |(_, n)| n);
+            request_secret(host, c, n + 1);
+        });
         Flow::Continue
     }
 
@@ -1098,5 +1129,15 @@ mod nametag_tests {
         // Body turned to face west (90): world -x is the body's forward, +z.
         let q = super::nametag_quad(90.0, 0.0, 0.0, 10.0, 2.3);
         assert!((q[0][2] - 0.25).abs() < 1e-5 && q[0][0].abs() < 1e-5);
+    }
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    #[test]
+    fn names_the_protocol_of_an_svc_version() {
+        let p = super::protocol_of;
+        assert_eq!((p("2.6.x"), p("2.5.30"), p("1.20.4-2.4.32"), p("1.21.11-2.7.0")), (Some(20), Some(18), Some(17), Some(21)));
+        assert_eq!((p("2.3.1"), p("weird")), (None, None));
     }
 }

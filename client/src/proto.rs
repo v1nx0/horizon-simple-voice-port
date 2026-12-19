@@ -181,6 +181,9 @@ pub mod channel {
     pub const REMOVE_GROUP: &str = "voicechat:remove_group";
     pub const ADD_CATEGORY: &str = "voicechat:add_category";
     pub const REMOVE_CATEGORY: &str = "voicechat:remove_category";
+    /// Protocols 17 and 18 (SVC 2.4.x, 2.5.x) send states here, in protocol 20's layout.
+    pub const PLAYER_STATE_V18: &str = "voicechat:player_state";
+    pub const PLAYER_STATES_V18: &str = "voicechat:player_states";
     /// Channels the client sends on.
     pub const TO_SERVER: [&str; 5] = [REQUEST_SECRET, UPDATE_STATE, JOIN_GROUP, CREATE_GROUP, LEAVE_GROUP];
     /// Channels the server only sends on.
@@ -406,10 +409,12 @@ pub fn category_str(id: &CategoryId) -> &str {
 }
 
 impl VolumeCategory {
-    pub fn read(r: &mut Reader) -> R<Self> {
+    /// `version`: the server's protocol; 18 and older have no translation keys.
+    pub fn read(r: &mut Reader, version: i32) -> R<Self> {
         let opt = |r: &mut Reader, max| -> R<Option<String>> { if r.bool()? { Ok(Some(r.utf(max)?)) } else { Ok(None) } };
         let (id, name) = (r.utf(16)?, r.utf(16)?);
-        let (name_key, description, description_key) = (opt(r, 256)?, opt(r, 256)?, opt(r, 256)?);
+        let (name_key, description, description_key) =
+            if version < 20 { (None, opt(r, 256)?, None) } else { (opt(r, 256)?, opt(r, 256)?, opt(r, 256)?) };
         let icon = if r.bool()? { Some((0..256).map(|_| r.i32().map(|v| v as u32)).collect::<R<_>>()?) } else { None };
         // Protocol 20 categories end at the icon.
         let parent = if r.remaining() == 0 { None } else { opt(r, 16)? };
@@ -452,13 +457,19 @@ pub enum FromServer {
 }
 
 impl FromServer {
-    /// None for a channel this enum doesn't cover. `legacy`: the server speaks protocol 20.
-    pub fn decode(channel_id: &str, body: &[u8], legacy: bool) -> R<Option<Self>> {
+    /// None for a channel this enum doesn't cover. `version`: the server's protocol (17 to 21).
+    pub fn decode(channel_id: &str, body: &[u8], version: i32) -> R<Option<Self>> {
         let r = &mut Reader::new(body);
-        let state = if legacy { PlayerState::read_legacy } else { PlayerState::read };
+        let state = if version < COMPATIBILITY_VERSION { PlayerState::read_legacy } else { PlayerState::read };
         Ok(Some(match channel_id {
+            // Protocol 18 removes a player by sending it disconnected.
+            channel::PLAYER_STATE_V18 => match PlayerState::read_legacy(r)? {
+                s if s.disconnected => Self::RemovePlayerState(s.uuid),
+                s => Self::PlayerState(s),
+            },
             channel::PLAYER_STATE => Self::PlayerState(state(r)?),
-            channel::PLAYER_STATES => {
+            channel::PLAYER_STATES | channel::PLAYER_STATES_V18 => {
+                let state = if channel_id == channel::PLAYER_STATES_V18 { PlayerState::read_legacy } else { state };
                 let n = r.i32()?;
                 // Each state is at least 18 bytes: a count past what's left is a bad packet.
                 if n < 0 || n as usize > body.len() / 18 {
@@ -480,7 +491,7 @@ impl FromServer {
                 kind: GroupType::from_i16(r.i16()?),
             }),
             channel::REMOVE_GROUP => Self::RemoveGroup(r.uuid()?),
-            channel::ADD_CATEGORY => Self::AddCategory(VolumeCategory::read(r)?),
+            channel::ADD_CATEGORY => Self::AddCategory(VolumeCategory::read(r, version)?),
             channel::REMOVE_CATEGORY => Self::RemoveCategory(r.utf(16)?),
             _ => return Ok(None),
         }))
@@ -573,6 +584,9 @@ pub struct InitData {
     /// The server sent SVC 2.6.x's secret (protocol 20, `LegacyProtocolV20`): no connection id,
     /// the player id stands in for it, and the voice handshake has no nonce.
     pub legacy: bool,
+    /// The server speaks protocol 18 or older (SVC 2.4.x, 2.5.x): the same secret layout as 20,
+    /// but voice packets use AES/CBC. The layout can't tell: the caller sets this.
+    pub cbc: bool,
 }
 
 impl InitData {
@@ -603,6 +617,7 @@ impl InitData {
             voice_host: r.utf(32767)?,
             allow_recording: r.bool()?,
             legacy,
+            cbc: false,
         };
         // A whole packet or none: the two layouts differ by 16 bytes.
         if r.remaining() != 0 {
@@ -805,9 +820,28 @@ mod legacy_tests {
         assert_eq!((init.server_port, init.mtu_size, init.voice_chat_distance, init.keep_alive), (55554, 1024, 75.0, 30000));
         assert_eq!((init.connection_id, init.voice_host.as_str(), init.allow_recording), (init.player_uuid, "172.65.200.198", true));
         let state = unhex("0000ddac4232976849729f03c92cdfdefa780c50726f47616d657231303535010466a790b5ed44409737688e2456ffbd");
-        let Ok(Some(FromServer::PlayerState(s))) = FromServer::decode(channel::PLAYER_STATE, &state, true) else { panic!() };
+        let Ok(Some(FromServer::PlayerState(s))) = FromServer::decode(channel::PLAYER_STATE, &state, 20) else { panic!() };
         assert_eq!((s.name.as_str(), s.disabled, s.group.is_some()), ("ProGamer1055", false, true));
         assert_eq!(VoicePacket::decode(&[0x6]), Ok(VoicePacket::AuthenticateAck { nonce: [0; 16] }));
+    }
+
+    /// Protocol 18 (SVC 2.5.x): its own state channels, a disconnected state removes, and
+    /// categories without translation keys.
+    #[test]
+    fn reads_protocol_18() {
+        let state = unhex("0000ddac4232976849729f03c92cdfdefa780c50726f47616d657231303535010466a790b5ed44409737688e2456ffbd");
+        let Ok(Some(FromServer::PlayerState(s))) = FromServer::decode(channel::PLAYER_STATE_V18, &state, 18) else { panic!() };
+        assert_eq!(s.name, "ProGamer1055");
+        let mut gone = state.clone();
+        gone[1] = 1;
+        assert_eq!(FromServer::decode(channel::PLAYER_STATE_V18, &gone, 18), Ok(Some(FromServer::RemovePlayerState(s.uuid))));
+        let mut w = Writer::default();
+        w.i32(1).raw(&state);
+        assert!(matches!(FromServer::decode(channel::PLAYER_STATES_V18, &w.0, 18), Ok(Some(FromServer::PlayerStates(v))) if v.len() == 1));
+        let mut w = Writer::default();
+        w.utf("music", 16).utf("Music", 16).bool(true).utf("Songs", 256).bool(false);
+        let Ok(Some(FromServer::AddCategory(c))) = FromServer::decode(channel::ADD_CATEGORY, &w.0, 18) else { panic!() };
+        assert_eq!((c.id.as_str(), c.description.as_deref(), c.name_key), ("music", Some("Songs"), None));
     }
 }
 
@@ -879,9 +913,9 @@ mod tests {
             (ToClient::JoinedGroup { group: Some(g.id), wrong_password: false }, FromServer::JoinedGroup { group: Some(g.id), wrong_password: false }),
             (ToClient::JoinedGroup { group: None, wrong_password: true }, FromServer::JoinedGroup { group: None, wrong_password: true }),
         ] {
-            assert_eq!(FromServer::decode(sent.channel(), &sent.encode(), false), Ok(Some(read)));
+            assert_eq!(FromServer::decode(sent.channel(), &sent.encode(), COMPATIBILITY_VERSION), Ok(Some(read)));
         }
-        assert_eq!(FromServer::decode(channel::PLAYER_STATES, &i32::MAX.to_be_bytes(), false), Err(DecodeError));
+        assert_eq!(FromServer::decode(channel::PLAYER_STATES, &i32::MAX.to_be_bytes(), COMPATIBILITY_VERSION), Err(DecodeError));
     }
 
     #[test]
@@ -891,10 +925,10 @@ mod tests {
         c.write(&mut w);
         // id, name, three optionals, icon flag + 256 ints, parent
         assert_eq!(w.0.len(), 6 + 6 + 1 + (1 + 1 + 5) + 1 + 1 + 1024 + 1 + 6);
-        assert_eq!(FromServer::decode(channel::ADD_CATEGORY, &w.0, false), Ok(Some(FromServer::AddCategory(c.clone()))));
+        assert_eq!(FromServer::decode(channel::ADD_CATEGORY, &w.0, COMPATIBILITY_VERSION), Ok(Some(FromServer::AddCategory(c.clone()))));
         let mut bad = Writer::default();
         VolumeCategory { id: "Music".into(), ..c }.write(&mut bad);
-        assert_eq!(FromServer::decode(channel::ADD_CATEGORY, &bad.0, false), Err(DecodeError));
+        assert_eq!(FromServer::decode(channel::ADD_CATEGORY, &bad.0, COMPATIBILITY_VERSION), Err(DecodeError));
         // A group sound with a category: flags 0b10 then the id.
         let p = VoicePacket::GroupSound { channel_id: Uuid::nil(), sender: Uuid::nil(), data: vec![], sequence_number: 0, category: Some("radio".into()) }.encode();
         assert_eq!(&p[p.len() - 7..], &[0b10, 5, b'r', b'a', b'd', b'i', b'o']);

@@ -11,8 +11,8 @@ pub const SUPPORTED: [i32; 2] = [18, 20];
 /// Old clients send only `disabled` here (SVC's `LegacyUpdateStatePacket`).
 pub const UPDATE_STATE: &str = "voicechat:update_state";
 /// Protocol 18's player state channels (`LegacyPlayerStatePacket`, `LegacyPlayerStatesPacket`).
-pub const PLAYER_STATE_V18: &str = "voicechat:player_state";
-pub const PLAYER_STATES_V18: &str = "voicechat:player_states";
+pub const PLAYER_STATE_V18: &str = channel::PLAYER_STATE_V18;
+pub const PLAYER_STATES_V18: &str = channel::PLAYER_STATES_V18;
 
 const AUTHENTICATE: u8 = 0x5;
 const AUTHENTICATE_ACK: u8 = 0x6;
