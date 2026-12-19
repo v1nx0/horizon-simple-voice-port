@@ -1086,7 +1086,8 @@ impl Hooks for VoicechatClientMod {
                 Some((id, name, c.config(host).player_volume(id)))
             });
             if let Some((id, name, volume)) = target {
-                crate::screen::draw_quick_volume(draw, id, &name, volume);
+                let hint = crate::screen::tr(host, "message.voicechat.quick_volume.hint", &[]);
+                crate::screen::draw_quick_volume(draw, id, &name, &hint, volume);
             }
         }
         if let Some(lines) = with_client(|c| c.debug.then(|| debug_lines(host, c))) {
