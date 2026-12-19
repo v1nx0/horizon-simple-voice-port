@@ -9,7 +9,7 @@
   "key.voice_chat_settings": "Voice Chat Settings",
   "gui.voicechat.voice_chat.title": "Voice Chat",
   "gui.voicechat.voice_chat_settings.title": "Voice Chat Settings",
-  "message.voicechat.incompatible_version": "This server's voice chat is made for %s of %s. Trying its older protocol...",
+  "message.voicechat.incompatible_version": "This server's voice chat is version %s of %s. Switching to match it...",
   "message.voicechat.settings": "Settings",
   "message.voicechat.group": "Group",
   "message.voicechat.adjust_volumes": "Adjust Volumes",
