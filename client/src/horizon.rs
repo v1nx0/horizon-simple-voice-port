@@ -47,7 +47,24 @@ fn aimed_at(eye: [f64; 3], yaw: f32, pitch: f32, players: impl IntoIterator<Item
 }
 
 /// The voice chat player the quick volume wheel would change, and their name.
-fn quick_volume_target(host: &dyn ClientHost, c: &Client) -> Option<(Uuid, String)> {
+fn quick_volume_target(host: &dyn ClientHost, c: &mut Client) -> Option<(Uuid, String)> {
+    // Held, the key stays on the first player it found until it's let go: no need to keep aiming.
+    let held = held(host, QUICK_VOLUME);
+    if held && !c.quick_volume_was_held {
+        c.quick_volume_lock = None;
+    }
+    c.quick_volume_was_held = held;
+    if let Some(s) = c.quick_volume_lock.and_then(|id| c.states.get(&id)).filter(|s| !s.disconnected) {
+        return Some((s.uuid, s.name.clone()));
+    }
+    let found = aimed_target(host, c)?;
+    if held {
+        c.quick_volume_lock = Some(found.0);
+    }
+    Some(found)
+}
+
+fn aimed_target(host: &dyn ClientHost, c: &Client) -> Option<(Uuid, String)> {
     let cam = host.camera()?;
     // Our own eyes; the camera's position, if the game can't say.
     let eye = host.local_player().and_then(|p| p.entity().eye_position(host)).unwrap_or(cam.position);
@@ -87,6 +104,9 @@ struct Client {
     /// Players drawn lately, by name: their eye position and when. The game can't look some
     /// players up by id (Donut SMP), but it draws them.
     seen_players: HashMap<String, ([f64; 3], std::time::Instant)>,
+    /// The player the held quick volume key stays on, and whether the key was held last frame.
+    quick_volume_lock: Option<Uuid>,
+    quick_volume_was_held: bool,
     /// When the quick volume wheel last logged that it found nobody.
     quick_volume_logged: Option<std::time::Instant>,
     /// Our muted/disabled state went to the server since connecting.
@@ -1079,6 +1099,10 @@ impl Hooks for VoicechatClientMod {
         // The quick volume wheel's popup, over the hotbar: while its key is held, and a moment
         // after a change.
         let recent = with_client(|c| c.quick_volume_changed.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500)));
+        if !recent && !held(host, QUICK_VOLUME) {
+            // Let go and the popup gone: the next hold looks for a player again.
+            with_client(|c| (c.quick_volume_lock, c.quick_volume_was_held) = (None, false));
+        }
         if (recent || held(host, QUICK_VOLUME)) && host.hud_mode() == mod_api::HudMode::AllVisible {
             // Only over a player: Alt is also held for Alt+Tab and the debug overlay.
             let target = with_client(|c| {

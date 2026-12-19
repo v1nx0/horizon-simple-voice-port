@@ -1641,7 +1641,7 @@ pub fn draw_quick_volume(draw: &mut dyn DrawContext, id: Uuid, name: &str, hint:
     let [sw, sh] = draw.size();
     let percent = format!("{:.0}%", volume * 100.0);
     let (nw, hw, pw) = (draw.text_width(name), draw.text_width(hint), draw.text_width(&percent));
-    let (w, h) = ((nw.max(hw) + pw + 68.0).max(160.0), 46.0);
+    let (w, h) = ((nw.max(hw) + pw + 56.0).max(140.0), 38.0);
     let (x, y) = (((sw - w) / 2.0).floor(), sh - 60.0 - h);
     // Outline, corners left out.
     for r in [[x + 2.0, y, w - 4.0, 1.0], [x + 2.0, y + h - 1.0, w - 4.0, 1.0], [x, y + 2.0, 1.0, h - 4.0], [x + w - 1.0, y + 2.0, 1.0, h - 4.0]] {
@@ -1664,23 +1664,18 @@ pub fn draw_quick_volume(draw: &mut dyn DrawContext, id: Uuid, name: &str, hint:
         draw.fill([r[0] + 1.0, r[1] + r[3] - 1.0, r[2] - 1.0, 1.0], 0xFFFF_FFFF);
         draw.fill([r[0] + r[2] - 1.0, r[1] + 1.0, 1.0, r[3] - 1.0], 0xFFFF_FFFF);
     };
-    sunken(draw, [x + 7.0, y + 7.0, 18.0, 18.0]);
-    head(draw, id, name, [x + 8.0, y + 8.0, 16.0, 16.0]);
-    draw.text(name, [x + 30.0, y + 7.0], 0xFF40_4040, false);
-    draw.text(hint, [x + 30.0, y + 17.0], 0xFF70_7070, false);
-    // The volume in vanilla's chat colours, dark enough for grey: orange quieter, green louder.
-    let (colour, light) = match volume {
-        v if v < 0.995 => (0xFFB0_6000, 0xFFE0_9030),
-        v if v > 1.005 => (0xFF00_8A00, 0xFF40_C040),
-        _ => (0xFF40_4040, 0xFF70_7070),
-    };
-    draw.text(&percent, [x + w - 7.0 - pw, y + 12.0], colour, false);
+    sunken(draw, [x + 6.0, y + 6.0, 14.0, 14.0]);
+    head(draw, id, name, [x + 7.0, y + 7.0, 12.0, 12.0]);
+    draw.text(name, [x + 24.0, y + 5.0], 0xFF40_4040, false);
+    draw.text(hint, [x + 24.0, y + 14.0], 0xFF70_7070, false);
+    let (colour, light) = volume_colours(volume);
+    draw.text(&percent, [x + w - 6.0 - pw, y + 9.0], colour, false);
     let speaker = if volume <= 0.0 { "speaker_small_off" } else { "speaker" };
     let size = if volume <= 0.0 { 9.0 } else { 16.0 };
-    let at = [x + w - 10.0 - pw - size, y + 16.0 - size / 2.0, size, size];
+    let at = [x + w - 9.0 - pw - size, y + 13.0 - size / 2.0, size, size];
     draw.sprite(&icon_sprite(speaker), [0.0, 0.0, size, size], at, None);
     // The bar: a lighter top row for depth, notched at each 100%.
-    let slot = [x + 7.0, y + 30.0, w - 14.0, 9.0];
+    let slot = [x + 6.0, y + 24.0, w - 12.0, 8.0];
     sunken(draw, slot);
     let r = [slot[0] + 1.0, slot[1] + 1.0, slot[2] - 2.0, slot[3] - 2.0];
     let filled = (r[2] * (volume / MAX_VOLUME).clamp(0.0, 1.0) as f32).round();
@@ -1693,6 +1688,19 @@ pub fn draw_quick_volume(draw: &mut dyn DrawContext, id: Uuid, name: &str, hint:
         // 100% stands out: it's where everyone starts.
         let (top, height, c) = if n == 1 { (slot[1] - 2.0, slot[3] + 4.0, 0xFF20_2020) } else { (r[1], r[3], 0x6020_2020) };
         draw.fill([nx, top, 1.0, height], c);
+    }
+}
+
+/// The quick volume panel's colour for `volume`, and a lighter one for the bar's top: aqua
+/// quieter, grey at 100%, then green to 200%, yellow to 300% and red to 400%. Dark enough for
+/// the grey panel.
+fn volume_colours(volume: f64) -> (u32, u32) {
+    match volume {
+        v if v < 0.995 => (0xFF00_8A8A, 0xFF40_C0C0),
+        v if v <= 1.005 => (0xFF40_4040, 0xFF70_7070),
+        v if v <= 2.005 => (0xFF00_8A00, 0xFF40_C040),
+        v if v <= 3.005 => (0xFFB0_A000, 0xFFE0_D040),
+        _ => (0xFFC0_2020, 0xFFFF_5050),
     }
 }
 
@@ -1717,6 +1725,13 @@ pub fn draw_group_hud(draw: &mut dyn DrawContext, c: &Ctx) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_volume_colours_by_level() {
+        let c = |v| volume_colours(v).0;
+        assert_eq!((c(0.5), c(1.0), c(1.5), c(2.0)), (0xFF00_8A8A, 0xFF40_4040, 0xFF00_8A00, 0xFF00_8A00));
+        assert_eq!((c(2.1), c(3.0), c(3.1), c(4.0)), (0xFFB0_A000, 0xFFB0_A000, 0xFFC0_2020, 0xFFC0_2020));
+    }
 
     #[test]
     fn sliders_map_svc_ranges() {
