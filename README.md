@@ -1,8 +1,10 @@
 <div align="center">
 
+<img src="icon.png" alt="Mod icon: a microphone with blue sound waves" width="128">
+
 # Simple Voice Chat for Horizon
 
-**Proximity voice chat for Horizon (Minecraft 26.3 in Rust), written from scratch in Rust and compatible with Simple Voice Chat 2.7.**
+**Proximity voice chat for Horizon (Minecraft 26.3 in Rust), written from scratch in Rust and compatible with Simple Voice Chat 2.4 to 2.7.**
 
 <img src="docs/banner.png" alt="Voice chat status icons: talking, whispering, speaker, group, muted, off, forced muted, disconnected" width="600">
 

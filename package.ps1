@@ -11,7 +11,7 @@ New-Item -ItemType Directory -Force $dist | Out-Null
 $stage = Join-Path $root "target\package\voicechat"
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force $stage | Out-Null
-foreach ($f in "Cargo.toml", "Cargo.lock", "horizon-mod.toml", "README.md", ".gitignore", "src") {
+foreach ($f in "Cargo.toml", "Cargo.lock", "horizon-mod.toml", "README.md", ".gitignore", "icon.png", "src") {
     Copy-Item -Recurse (Join-Path $root $f) $stage
 }
 # Reuse the SDK already fetched for the root folder instead of downloading it again.
