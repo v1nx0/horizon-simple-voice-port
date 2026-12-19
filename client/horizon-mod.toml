@@ -12,4 +12,4 @@ capabilities = ["registries"]
 game = "26.3"
 # Horizon SDK 7ec3f5b (2026-12-14), the same pin as the server mod.
 horizon = "7ec3f5b46c2cd06bff377e8080bffef3e7edff19"
-mixins = "4b21053b491513f3991272cca1898e39889de06c"
+mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"

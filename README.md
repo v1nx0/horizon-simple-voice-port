@@ -271,7 +271,7 @@ Tested in game (2026-12-18): two Horizon clients on a WSL test server, both conn
 - **Client channels.** SVC's channels are plain plugin channels, so the client registers none. It reads `voicechat:secret` in the `client_packet` hook, and sends `minecraft:register` and its requests as vanilla `custom_payload` packets through `send_packet`. This works on Paper, Fabric and Horizon servers alike. Declaring them as Horizon payloads instead makes the game refuse the mod at load.
 - **Voice port and bind address.** These come from `server-port` and `server-ip` in `server.properties`. `horizon-server` rewrites that file from `server.toml` before every start, so it is exactly what the game binds. The mod reads it from the instance folder and falls back to the working directory.
 - **Two mods.** The client is a separate mod because a `side = "server"` mod may not listen on client hooks, and a client-only mod never blocks a join (like SVC's client, it is optional).
-- **Build pins.** `horizon-mod.toml` pins SDK `7ec3f5b46c` (2026-12-14) and mixins `4b21053b49`. `Cargo.lock` is pinned with `horizon-launcher native-lock`.
+- **Build pins.** `horizon-mod.toml` pins SDK `7ec3f5b46c` (2026-12-14) and mixins `e59da9094f` (the revision the SDK names). `Cargo.lock` is pinned with `horizon-launcher native-lock`.
 - **No native C libraries.** Crypto uses RustCrypto (`aes-gcm`, `hmac`, `sha2`, `getrandom`), not `ring`. The prebuilt game already links `ring`'s C code, and a mod may not add a second copy of a native library. Opus and RNNoise are pure Rust for the same reason.
 
 </details>
