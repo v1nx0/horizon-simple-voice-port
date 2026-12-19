@@ -546,11 +546,10 @@ impl Hooks for VoicechatClientMod {
             }
             return;
         }
-        let version = with_client(|c| if c.legacy { c.answered_version.unwrap_or(20).min(20) } else { COMPATIBILITY_VERSION });
-
-        // After a server move, states can come before the new secret says which format is used.
-        let decoded = FromServer::decode(&p.channel, &p.data, version)
-            .or_else(|e| if version < COMPATIBILITY_VERSION { Err(e) } else { FromServer::decode(&p.channel, &p.data, 20) });
+        // The server sends states, groups and categories (just before the secret, too) only once it
+        // accepted a request, in that request's version.
+        let version = with_client(|c| if c.asked_version == 0 { COMPATIBILITY_VERSION } else { c.asked_version });
+        let decoded = FromServer::decode(&p.channel, &p.data, version);
         let msg = match decoded {
             Ok(Some(m)) => m,
             Ok(None) => return,

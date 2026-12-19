@@ -464,11 +464,8 @@ impl FromServer {
         let r = &mut Reader::new(body);
         let state = if version < COMPATIBILITY_VERSION { PlayerState::read_legacy } else { PlayerState::read };
         Ok(Some(match channel_id {
-            // Protocol 18 removes a player by sending it disconnected.
-            channel::PLAYER_STATE_V18 => match PlayerState::read_legacy(r)? {
-                s if s.disconnected => Self::RemovePlayerState(s.uuid),
-                s => Self::PlayerState(s),
-            },
+            // Protocol 18 also marks a player who left as disconnected, like one without voice chat.
+            channel::PLAYER_STATE_V18 => Self::PlayerState(PlayerState::read_legacy(r)?),
             channel::PLAYER_STATE => Self::PlayerState(state(r)?),
             channel::PLAYER_STATES | channel::PLAYER_STATES_V18 => {
                 let state = if channel_id == channel::PLAYER_STATES_V18 { PlayerState::read_legacy } else { state };
@@ -828,16 +825,12 @@ mod legacy_tests {
         assert_eq!(VoicePacket::decode(&[0x6]), Ok(VoicePacket::AuthenticateAck { nonce: [0; 16] }));
     }
 
-    /// Protocol 18 (SVC 2.5.x): its own state channels, a disconnected state removes, and
-    /// categories without translation keys.
+    /// Protocol 18 (SVC 2.5.x): its own state channels and categories without translation keys.
     #[test]
     fn reads_protocol_18() {
         let state = unhex("0000ddac4232976849729f03c92cdfdefa780c50726f47616d657231303535010466a790b5ed44409737688e2456ffbd");
         let Ok(Some(FromServer::PlayerState(s))) = FromServer::decode(channel::PLAYER_STATE_V18, &state, 18) else { panic!() };
         assert_eq!(s.name, "ProGamer1055");
-        let mut gone = state.clone();
-        gone[1] = 1;
-        assert_eq!(FromServer::decode(channel::PLAYER_STATE_V18, &gone, 18), Ok(Some(FromServer::RemovePlayerState(s.uuid))));
         let mut w = Writer::default();
         w.i32(1).raw(&state);
         assert!(matches!(FromServer::decode(channel::PLAYER_STATES_V18, &w.0, 18), Ok(Some(FromServer::PlayerStates(v))) if v.len() == 1));
