@@ -52,7 +52,8 @@ fn quick_volume_target(host: &dyn ClientHost, c: &Client) -> Option<(Uuid, Strin
     let cam = host.camera()?;
     let eye = [cam.position[0], cam.position[1] + cam.eye_height as f64, cam.position[2]];
     let players = c.states.values().filter(|s| Some(s.uuid) != c.own && !s.disconnected).filter_map(|s| {
-        Some((s.uuid, host.player(s.uuid.as_u128())?.entity().eye_position(host)?))
+        let drawn = c.seen_players.get(&s.name).filter(|(_, t)| t.elapsed() < std::time::Duration::from_millis(500)).map(|(at, _)| *at);
+        Some((s.uuid, drawn.or_else(|| host.player(s.uuid.as_u128())?.entity().eye_position(host))?))
     });
     let id = aimed_at(eye, cam.yaw, cam.pitch, players)?;
     Some((id, c.states.get(&id).map(|s| s.name.clone()).unwrap_or_default()))
@@ -83,6 +84,11 @@ struct Client {
     debug: bool,
     /// When the quick volume wheel last changed a volume: its popup stays a moment after.
     quick_volume_changed: Option<std::time::Instant>,
+    /// Players drawn lately, by name: their eye position and when. The game can't look some
+    /// players up by id (Donut SMP), but it draws them.
+    seen_players: HashMap<String, ([f64; 3], std::time::Instant)>,
+    /// When the quick volume wheel last logged that it found nobody.
+    quick_volume_logged: Option<std::time::Instant>,
     /// Our muted/disabled state went to the server since connecting.
     state_sent: bool,
     /// The toggle keys' state last tick: a toggle fires once per press, not per auto-repeat.
@@ -180,6 +186,7 @@ impl Client {
         self.joined_at = None;
         self.server_has_voice = false;
         self.legacy = false;
+        self.seen_players.clear();
         self.groups.clear();
         self.states.clear();
         self.group = None;
@@ -552,7 +559,14 @@ impl Hooks for VoicechatClientMod {
             return Flow::Continue;
         }
         let changed = with_client(|c| {
-            let (id, _) = quick_volume_target(&*host, c)?;
+            let Some((id, _)) = quick_volume_target(&*host, c) else {
+                if c.quick_volume_logged.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(5)) {
+                    c.quick_volume_logged = Some(std::time::Instant::now());
+                    let drawn = c.seen_players.values().filter(|(_, t)| t.elapsed() < std::time::Duration::from_millis(500)).count();
+                    log::info!("Quick volume: no voice chat player in the crosshair ({} with voice chat, {drawn} drawn)", c.states.len().saturating_sub(1));
+                }
+                return None;
+            };
             let cfg = c.config(&*host);
             let volume = ((cfg.player_volume(id) + steps as f64 * QUICK_VOLUME_STEP).clamp(0.0, crate::config::MAX_VOLUME) * 10.0).round() / 10.0;
             cfg.set_player_volume(id, volume);
@@ -1024,6 +1038,17 @@ impl Hooks for VoicechatClientMod {
 
     /// SVC's `onRenderName`: the voice icon right of another player's name tag.
     fn render_player_post(&self, host: &dyn ClientHost, event: &mut RenderPlayerPostEvent<'_>) {
+        // Where each drawn player is, for the quick volume wheel.
+        if !event.who.local {
+            if let Some(eye) = host.entity(event.player.id).and_then(|e| e.eye_position(host)) {
+                with_client(|c| {
+                    if c.seen_players.len() > 256 {
+                        c.seen_players.retain(|_, (_, t)| t.elapsed() < std::time::Duration::from_secs(1));
+                    }
+                    c.seen_players.insert(event.who.name.to_owned(), (eye, std::time::Instant::now()));
+                });
+            }
+        }
         if event.who.local || host.hud_mode() != mod_api::HudMode::AllVisible {
             return;
         }
