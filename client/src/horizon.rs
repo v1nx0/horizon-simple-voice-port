@@ -7,7 +7,7 @@ use crate::screen::{Ctx, Page, Pending, Ui};
 use crate::proto::{COMPATIBILITY_VERSION, ClientGroup, FromServer, InitData, PlayerState, ToServer, VolumeCategory, channel, split_host_port};
 use crate::voice::{MicSettings, MicTest, Session};
 use mod_api::{
-    ClientChatReceivedEvent, ClientDisconnectingEvent, ClientHost, CommandEvent, ClientModifiers, ClientPacketEvent, ClientTickPreEvent, Flow, Hooks, MouseButtonPreEvent, Identifier, KeyConflictContext,
+    ClientChatReceivedEvent, ClientDisconnectingEvent, ClientHost, CommandEvent, ClientModifiers, ClientPacketEvent, ClientTickPreEvent, Flow, Hooks, MouseButtonPreEvent, MouseScrollingEvent, Identifier, KeyConflictContext,
     KeyRegistration, Registrar, RegistrationContext, RenderGuiPostEvent, RenderPlayerPostEvent, ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent,
     ScreenCharTypedPreEvent, ScreenMouseButtonReleasedPreEvent, ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent,
     ScreenRenderPostEvent, ServerboundPlayPacket,
@@ -21,6 +21,42 @@ use std::sync::Mutex;
 
 const MOD_ID: &str = "voicechat_client";
 const CONFIG: &str = "config/voicechat/voicechat-client.properties";
+/// The quick volume wheel's key: held, the wheel sets the volume of the player looked at.
+const QUICK_VOLUME: &str = "voice_chat_quick_volume";
+/// One wheel step of the quick volume wheel: 10%.
+const QUICK_VOLUME_STEP: f64 = 0.1;
+
+/// The player the crosshair points at, for the quick volume wheel: the one nearest the line of
+/// sight (eye or chest within about half a block of it, a little more far away), up to 64 blocks.
+fn aimed_at(eye: [f64; 3], yaw: f32, pitch: f32, players: impl IntoIterator<Item = (Uuid, [f64; 3])>) -> Option<Uuid> {
+    let (y, p) = ((yaw as f64).to_radians(), (pitch as f64).to_radians());
+    let dir = [-y.sin() * p.cos(), -p.sin(), y.cos() * p.cos()];
+    let miss = |at: [f64; 3]| {
+        let d = [at[0] - eye[0], at[1] - eye[1], at[2] - eye[2]];
+        let along = d[0] * dir[0] + d[1] * dir[1] + d[2] * dir[2];
+        let off = ((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) - along * along).max(0.0).sqrt();
+        (along > 0.5 && along <= 64.0 && off <= 0.6 + 0.02 * along).then_some(off)
+    };
+    players
+        .into_iter()
+        .filter_map(|(id, at)| {
+            let chest = [at[0], at[1] - 0.7, at[2]];
+            [miss(at), miss(chest)].into_iter().flatten().min_by(f64::total_cmp).map(|off| (id, off))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(id, _)| id)
+}
+
+/// The voice chat player the quick volume wheel would change, and their name.
+fn quick_volume_target(host: &dyn ClientHost, c: &Client) -> Option<(Uuid, String)> {
+    let cam = host.camera()?;
+    let eye = [cam.position[0], cam.position[1] + cam.eye_height as f64, cam.position[2]];
+    let players = c.states.values().filter(|s| Some(s.uuid) != c.own && !s.disconnected).filter_map(|s| {
+        Some((s.uuid, host.player(s.uuid.as_u128())?.entity().eye_position(host)?))
+    });
+    let id = aimed_at(eye, cam.yaw, cam.pitch, players)?;
+    Some((id, c.states.get(&id).map(|s| s.name.clone()).unwrap_or_default()))
+}
 
 #[derive(Default)]
 struct Client {
@@ -45,6 +81,8 @@ struct Client {
     legacy: bool,
     /// SVC's debug overlay (Alt + the menu key).
     debug: bool,
+    /// When the quick volume wheel last changed a volume: its popup stays a moment after.
+    quick_volume_changed: Option<std::time::Instant>,
     /// Our muted/disabled state went to the server since connecting.
     state_sent: bool,
     /// The toggle keys' state last tick: a toggle fires once per press, not per auto-repeat.
@@ -488,6 +526,8 @@ impl Hooks for VoicechatClientMod {
             ("voice_chat_group", "key.keyboard.unknown"),
             ("voice_chat_adjust_volumes", "key.keyboard.unknown"),
             ("voice_chat_toggle_recording", "key.keyboard.unknown"),
+            // Ours, not SVC's: hold and scroll while looking at a player to set their volume.
+            (QUICK_VOLUME, "key.keyboard.g"),
         ] {
             r.register_key_mapping(
                 KeyRegistration::new(id, key).label(&format!("key.{id}")).modifiers(ClientModifiers::default()).category("key.category.voicechat.voicechat").context(KeyConflictContext::InGame),
@@ -502,6 +542,24 @@ impl Hooks for VoicechatClientMod {
             open_folder(&dir);
         }
         Flow::Cancel
+    }
+
+    /// The quick volume wheel: with its key held, the wheel sets the looked-at player's volume
+    /// instead of moving the hotbar.
+    fn mouse_scrolling(&self, host: &mut dyn ClientHost, event: &mut MouseScrollingEvent) -> Flow {
+        let steps = event.accumulated[1];
+        if steps == 0 || !held(&*host, QUICK_VOLUME) {
+            return Flow::Continue;
+        }
+        let changed = with_client(|c| {
+            let (id, _) = quick_volume_target(&*host, c)?;
+            let cfg = c.config(&*host);
+            let volume = ((cfg.player_volume(id) + steps as f64 * QUICK_VOLUME_STEP).clamp(0.0, crate::config::MAX_VOLUME) * 10.0).round() / 10.0;
+            cfg.set_player_volume(id, volume);
+            c.quick_volume_changed = Some(std::time::Instant::now());
+            Some(())
+        });
+        if changed.is_some() { Flow::Cancel } else { Flow::Continue }
     }
 
     fn mouse_button_pre(&self, _: &mut dyn ClientHost, event: &mut MouseButtonPreEvent) -> Flow {
@@ -992,6 +1050,23 @@ impl Hooks for VoicechatClientMod {
 
     fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
         let draw = &mut *event.draw;
+        // The quick volume wheel's popup, over the hotbar: while its key is held, and a moment
+        // after a change.
+        let recent = with_client(|c| c.quick_volume_changed.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500)));
+        if (recent || held(host, QUICK_VOLUME)) && host.hud_mode() == mod_api::HudMode::AllVisible {
+            let line = with_client(|c| match quick_volume_target(host, c) {
+                Some((id, name)) => {
+                    let percent = format!("{:.0}%", c.config(host).player_volume(id) * 100.0);
+                    crate::screen::tr(host, "message.voicechat.quick_volume", &[&name, &percent])
+                }
+                None => crate::screen::tr(host, "message.voicechat.quick_volume_aim", &[]),
+            });
+            let [w, h] = draw.size();
+            let tw = draw.text_width(&line);
+            let (x, y) = (((w - tw) / 2.0).floor(), h - 72.0);
+            draw.fill([x - 3.0, y - 3.0, tw + 6.0, 14.0], 0x9000_0000);
+            draw.text(&line, [x, y], 0xFFFF_FFFF, true);
+        }
         if let Some(lines) = with_client(|c| c.debug.then(|| debug_lines(host, c))) {
             // SVC's DebugOverlay.drawRight: right-aligned from y 25, a 1 px grey backing per line.
             let w = draw.size()[0];
@@ -1135,6 +1210,26 @@ mod nametag_tests {
         // Body turned to face west (90): world -x is the body's forward, +z.
         let q = super::nametag_quad(90.0, 0.0, 0.0, 10.0, 2.3);
         assert!((q[0][2] - 0.25).abs() < 1e-5 && q[0][0].abs() < 1e-5);
+    }
+}
+
+#[cfg(test)]
+mod quick_volume_tests {
+    use super::*;
+
+    #[test]
+    fn picks_the_player_in_the_crosshair() {
+        let eye = [0.0, 65.62, 0.0];
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        // Facing +Z (yaw 0, level): `a` straight ahead 10 blocks off, `b` well to the side.
+        let players = [(a, [0.0, 65.62, 10.0]), (b, [5.0, 65.62, 10.0])];
+        assert_eq!(aimed_at(eye, 0.0, 0.0, players), Some(a));
+        // Aiming at a's chest still counts; aiming far left or behind finds nobody.
+        assert_eq!(aimed_at(eye, 0.0, 4.0, [(a, [0.0, 65.62, 10.0])]), Some(a));
+        assert_eq!(aimed_at(eye, 90.0, 0.0, players), None);
+        assert_eq!(aimed_at(eye, 180.0, 0.0, players), None);
+        // Yaw 90 faces -X.
+        assert_eq!(aimed_at(eye, 90.0, 0.0, [(b, [-8.0, 65.62, 0.0])]), Some(b));
     }
 }
 
