@@ -35,13 +35,13 @@ fn aimed_at(eye: [f64; 3], yaw: f32, pitch: f32, players: impl IntoIterator<Item
         let d = [at[0] - eye[0], at[1] - eye[1], at[2] - eye[2]];
         let along = d[0] * dir[0] + d[1] * dir[1] + d[2] * dir[2];
         let off = ((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) - along * along).max(0.0).sqrt();
-        (along > 0.5 && along <= 64.0 && off <= 0.6 + 0.02 * along).then_some(off)
+        (along > 0.5 && along <= 64.0 && off <= 0.7 + 0.03 * along).then_some(off)
     };
     players
         .into_iter()
         .filter_map(|(id, at)| {
-            let chest = [at[0], at[1] - 0.7, at[2]];
-            [miss(at), miss(chest)].into_iter().flatten().min_by(f64::total_cmp).map(|off| (id, off))
+            let (chest, hips) = ([at[0], at[1] - 0.7, at[2]], [at[0], at[1] - 1.2, at[2]]);
+            [miss(at), miss(chest), miss(hips)].into_iter().flatten().min_by(f64::total_cmp).map(|off| (id, off))
         })
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(id, _)| id)
@@ -50,7 +50,8 @@ fn aimed_at(eye: [f64; 3], yaw: f32, pitch: f32, players: impl IntoIterator<Item
 /// The voice chat player the quick volume wheel would change, and their name.
 fn quick_volume_target(host: &dyn ClientHost, c: &Client) -> Option<(Uuid, String)> {
     let cam = host.camera()?;
-    let eye = [cam.position[0], cam.position[1] + cam.eye_height as f64, cam.position[2]];
+    // Our own eyes; the camera's position, if the game can't say.
+    let eye = host.local_player().and_then(|p| p.entity().eye_position(host)).unwrap_or(cam.position);
     let players = c.states.values().filter(|s| Some(s.uuid) != c.own && !s.disconnected).filter_map(|s| {
         let drawn = c.seen_players.get(&s.name).filter(|(_, t)| t.elapsed() < std::time::Duration::from_millis(500)).map(|(at, _)| *at);
         Some((s.uuid, drawn.or_else(|| host.player(s.uuid.as_u128())?.entity().eye_position(host))?))
@@ -562,8 +563,17 @@ impl Hooks for VoicechatClientMod {
             let Some((id, _)) = quick_volume_target(&*host, c) else {
                 if c.quick_volume_logged.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(5)) {
                     c.quick_volume_logged = Some(std::time::Instant::now());
-                    let drawn = c.seen_players.values().filter(|(_, t)| t.elapsed() < std::time::Duration::from_millis(500)).count();
-                    log::info!("Quick volume: no voice chat player in the crosshair ({} with voice chat, {drawn} drawn)", c.states.len().saturating_sub(1));
+                    let drawn: Vec<String> = c
+                        .seen_players
+                        .iter()
+                        .filter(|(_, (_, t))| t.elapsed() < std::time::Duration::from_millis(500))
+                        .map(|(name, (at, _))| {
+                            let voice = c.states.values().any(|s| &s.name == name && !s.disconnected);
+                            format!("{name} at {:.1} {:.1} {:.1}{}", at[0], at[1], at[2], if voice { "" } else { " (no voice chat)" })
+                        })
+                        .collect();
+                    let me = host.camera().map(|cam| format!("{:.1} {:.1} {:.1} yaw {:.0} pitch {:.0}", cam.position[0], cam.position[1], cam.position[2], cam.yaw, cam.pitch)).unwrap_or_default();
+                    log::info!("Quick volume: no voice chat player in the crosshair ({} with voice chat; camera {me}; drawn: {})", c.states.len().saturating_sub(1), drawn.join(", "));
                 }
                 return None;
             };
