@@ -413,8 +413,10 @@ impl VolumeCategory {
     pub fn read(r: &mut Reader, version: i32) -> R<Self> {
         let opt = |r: &mut Reader, max| -> R<Option<String>> { if r.bool()? { Ok(Some(r.utf(max)?)) } else { Ok(None) } };
         let (id, name) = (r.utf(16)?, r.utf(16)?);
+        // Before 21 these strings may be 32767 long.
+        let max = if version < COMPATIBILITY_VERSION { 32767 } else { 256 };
         let (name_key, description, description_key) =
-            if version < 20 { (None, opt(r, 256)?, None) } else { (opt(r, 256)?, opt(r, 256)?, opt(r, 256)?) };
+            if version < 20 { (None, opt(r, max)?, None) } else { (opt(r, max)?, opt(r, max)?, opt(r, max)?) };
         let icon = if r.bool()? { Some((0..256).map(|_| r.i32().map(|v| v as u32)).collect::<R<_>>()?) } else { None };
         // Protocol 20 categories end at the icon.
         let parent = if r.remaining() == 0 { None } else { opt(r, 16)? };
@@ -482,12 +484,13 @@ impl FromServer {
                 let group = if r.bool()? { Some(r.uuid()?) } else { None };
                 Self::JoinedGroup { group, wrong_password: r.bool()? }
             }
+            // Before 21 names may be 512 long; protocol 17 (SVC 2.4.x) has no hidden flag.
             channel::ADD_GROUP => Self::AddGroup(ClientGroup {
                 id: r.uuid()?,
-                name: r.utf(MAX_GROUP_NAME_LENGTH)?,
+                name: r.utf(if version < COMPATIBILITY_VERSION { 512 } else { MAX_GROUP_NAME_LENGTH })?,
                 has_password: r.bool()?,
                 persistent: r.bool()?,
-                hidden: r.bool()?,
+                hidden: version > 17 && r.bool()?,
                 kind: GroupType::from_i16(r.i16()?),
             }),
             channel::REMOVE_GROUP => Self::RemoveGroup(r.uuid()?),
@@ -842,6 +845,12 @@ mod legacy_tests {
         w.utf("music", 16).utf("Music", 16).bool(true).utf("Songs", 256).bool(false);
         let Ok(Some(FromServer::AddCategory(c))) = FromServer::decode(channel::ADD_CATEGORY, &w.0, 18) else { panic!() };
         assert_eq!((c.id.as_str(), c.description.as_deref(), c.name_key), ("music", Some("Songs"), None));
+        // Protocol 17 groups have no hidden flag; old servers allow long names.
+        let long = "g".repeat(30);
+        let mut w = Writer::default();
+        w.uuid(&s.uuid).utf(&long, 512).bool(true).bool(false).i16(0);
+        let Ok(Some(FromServer::AddGroup(g))) = FromServer::decode(channel::ADD_GROUP, &w.0, 17) else { panic!() };
+        assert_eq!((g.name.as_str(), g.has_password, g.hidden), (long.as_str(), true, false));
     }
 }
 

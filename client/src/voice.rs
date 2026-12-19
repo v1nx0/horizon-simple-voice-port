@@ -228,7 +228,7 @@ impl Session {
 
     /// No keep-alive for ten intervals (SVC's `checkTimeout`).
     pub fn timed_out(&self) -> bool {
-        self.is_connected() && self.shared.now() - self.shared.last_keep_alive.load(Relaxed) > self.init.keep_alive.max(1) as u64 * 10
+        self.is_connected() && self.shared.now().saturating_sub(self.shared.last_keep_alive.load(Relaxed)) > self.init.keep_alive.max(1) as u64 * 10
     }
 
     /// Recomputes every speaker's gains from the listener and forgets silent ones.

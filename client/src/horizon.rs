@@ -415,7 +415,8 @@ fn on_secret(host: &mut dyn ClientHost, data: &[u8]) {
         // An offline mic test would hold the microphone alongside the new connection.
         c.mic_test = None;
         c.server_has_voice = true;
-        c.answered_version = Some(c.asked_version);
+        // The layout says 21 or older; a late answer to an earlier 21 request can follow a 20 one.
+        c.answered_version = Some(if init.legacy { c.asked_version.min(20) } else { COMPATIBILITY_VERSION });
         c.legacy = init.legacy;
         c.joined_at.get_or_insert_with(std::time::Instant::now);
         c.own = Some(init.player_uuid);
