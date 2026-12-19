@@ -21,8 +21,7 @@ use std::sync::Mutex;
 
 const MOD_ID: &str = "voicechat_client";
 const CONFIG: &str = "config/voicechat/voicechat-client.properties";
-/// The quick volume wheel's key: held, the wheel sets the volume of the player looked at.
-const QUICK_VOLUME: &str = "voice_chat_quick_volume";
+use crate::screen::QUICK_VOLUME;
 /// One wheel step of the quick volume wheel: 10%.
 const QUICK_VOLUME_STEP: f64 = 0.1;
 
@@ -861,8 +860,8 @@ impl Hooks for VoicechatClientMod {
                 for p in std::mem::take(&mut ui.pending) {
                     match p {
                         Pending::Close => host.mod_screen_close(MOD_ID),
-                        Pending::BindPtt(key) => {
-                            host.set_keybind(MOD_ID, "push_to_talk", &key, 0);
+                        Pending::Bind(id, key) => {
+                            host.set_keybind(MOD_ID, id, &key, 0);
                         }
                         Pending::StateChanged => changed = true,
                         Pending::Send(p) => sends.push(p),
@@ -1090,17 +1089,12 @@ impl Hooks for VoicechatClientMod {
         let recent = with_client(|c| c.quick_volume_changed.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500)));
         if (recent || held(host, QUICK_VOLUME)) && host.hud_mode() == mod_api::HudMode::AllVisible {
             // Only over a player: Alt is also held for Alt+Tab and the debug overlay.
-            let line = with_client(|c| {
+            let target = with_client(|c| {
                 let (id, name) = quick_volume_target(host, c)?;
-                let percent = format!("{:.0}%", c.config(host).player_volume(id) * 100.0);
-                Some(crate::screen::tr(host, "message.voicechat.quick_volume", &[&name, &percent]))
+                Some((id, name, c.config(host).player_volume(id)))
             });
-            if let Some(line) = line {
-            let [w, h] = draw.size();
-            let tw = draw.text_width(&line);
-            let (x, y) = (((w - tw) / 2.0).floor(), h - 72.0);
-            draw.fill([x - 3.0, y - 3.0, tw + 6.0, 14.0], 0x9000_0000);
-            draw.text(&line, [x, y], 0xFFFF_FFFF, true);
+            if let Some((id, name, volume)) = target {
+                crate::screen::draw_quick_volume(draw, id, &name, volume);
             }
         }
         if let Some(lines) = with_client(|c| c.debug.then(|| debug_lines(host, c))) {

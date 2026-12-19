@@ -16,6 +16,8 @@ use std::sync::atomic::Ordering::Relaxed;
 use uuid::Uuid;
 
 const MOD_ID: &str = "voicechat_client";
+/// The quick player volume key: held, the wheel sets the volume of the player looked at.
+pub const QUICK_VOLUME: &str = "voice_chat_quick_volume";
 /// SVC's `VoiceChatScreenBase.FONT_COLOR` (-12566464).
 const FONT_COLOR: u32 = 0xFF40_4040;
 const WHITE: u32 = 0xFFFF_FFFF;
@@ -133,6 +135,7 @@ enum Act {
     MicTest,
     Activation,
     Ptt,
+    QuickVolumeKey,
     AudioType,
     Devices(bool),
     Back,
@@ -165,7 +168,8 @@ enum Act {
 pub enum Pending {
     Close,
     /// Bind push to talk to this key name (`key.keyboard.unknown` unbinds).
-    BindPtt(String),
+    /// Bind key mapping `.0` to key `.1`.
+    Bind(&'static str, String),
     /// Muted or disabled changed: tell the server.
     StateChanged,
     Send(ToServer),
@@ -292,8 +296,8 @@ pub struct Ui {
     /// The list rows' sliders as last drawn, for clicks.
     row_sliders: Vec<(Slider, [f32; 4])>,
     search_field: Option<WidgetId>,
-    /// The push to talk button is waiting for a key.
-    listening: bool,
+    /// The key button waiting for a key: the key mapping's id.
+    listening: Option<&'static str>,
     scroll: f32,
     /// The text fields of the create and password screens.
     fields: Widgets,
@@ -482,7 +486,7 @@ impl Ui {
             drag: None,
             row_sliders: Vec::new(),
             search_field: None,
-            listening: false,
+            listening: None,
             scroll: 0.0,
             fields: Widgets::new(),
             name_field: None,
@@ -500,7 +504,7 @@ impl Ui {
     pub fn open(&mut self, page: Page) {
         self.page = page;
         self.drag = None;
-        self.listening = false;
+        self.listening = None;
         self.scroll = 0.0;
         self.fields = Widgets::new();
         self.name_field = None;
@@ -772,10 +776,10 @@ impl Ui {
                 ..w(r, Kind::Slider(Slider::Threshold, threshold, tr(host, "message.voicechat.voice_activation", &[&db.to_string()]), if db >= -10.0 { RED } else { WHITE }), Act::None, active, None)
             }
         };
-        let ptt_label = || {
-            let name = key_name(host, &bound_key(host, "push_to_talk"));
-            let ptt = tr(host, "message.voicechat.activation_type.ptt", &[]);
-            if self.listening {
+        let key_label = |id: &'static str, label_key: &str| {
+            let name = key_name(host, &bound_key(host, id));
+            let ptt = tr(host, label_key, &[]);
+            if self.listening == Some(id) {
                 let mut key = TextStyle::default();
                 key.color = Some("white".into());
                 key.underlined = Some(true);
@@ -823,7 +827,7 @@ impl Ui {
                 if voice {
                     out.push(vad([x, row(4.0), width, 20.0]));
                 } else {
-                    out.push(w([x, row(4.0), width, 20.0], Kind::Label(ptt_label()), Act::Ptt, true, Some(tr(host, "message.voicechat.press_to_reassign_key", &[]))));
+                    out.push(w([x, row(4.0), width, 20.0], Kind::Label(key_label("push_to_talk", "message.voicechat.activation_type.ptt")), Act::Ptt, true, Some(tr(host, "message.voicechat.press_to_reassign_key", &[]))));
                 }
                 out.push(threshold_slider([x, row(5.0), width, 20.0], voice && !cfg.vad));
                 let kind = tr(host, &format!("message.voicechat.audio_type.{}", cfg.audio_type.name().to_lowercase()), &[]);
@@ -831,7 +835,9 @@ impl Ui {
                 let half = width / 2.0 - 1.0;
                 out.push(w([x, row(7.0), half, 20.0], Kind::Button(tr(host, "message.voicechat.select_microphone", &[])), Act::Devices(true), true, None));
                 out.push(w([l + 248.0 / 2.0 + 1.0, row(7.0), half, 20.0], Kind::Button(tr(host, "message.voicechat.select_speaker", &[])), Act::Devices(false), true, None));
-                out.push(w([x, row(8.0), width, 20.0], Kind::Button(tr(host, "cloth_config.voicechat.config.recording_destination", &[])), Act::RecordingFolder, true, None));
+                out.push(w([x, row(8.0), half, 20.0], Kind::Button(tr(host, "cloth_config.voicechat.config.recording_destination", &[])), Act::RecordingFolder, true, None));
+                // Ours: the quick player volume key, beside it.
+                out.push(w([l + 248.0 / 2.0 + 1.0, row(8.0), half, 20.0], Kind::Label(key_label(QUICK_VOLUME, "message.voicechat.quick_volume_key")), Act::QuickVolumeKey, true, Some(tr(host, "message.voicechat.quick_volume_key.tooltip", &[]))));
                 out
             }
             Page::JoinGroup => vec![w([l + 7.0, t + ys - 27.0, xs - 14.0, 20.0], Kind::Button(tr(host, "message.voicechat.create_group_button", &[])), Act::OpenCreate, true, None)],
@@ -899,7 +905,7 @@ impl Ui {
                         w([l + xs / 2.0 + 4.0, bottom - 28.0, half, 20.0], Kind::Button(tr(host, "message.voicechat.onboarding.activation.voice.name", &[])), Act::Choose(Activation::Voice), true, None),
                         back(true),
                     ],
-                    Step::Ptt => vec![w([l + 40.0, ptt_button_y(t, ys), xs - 80.0, 20.0], Kind::Label(ptt_label()), Act::Ptt, true, None), back(false), next],
+                    Step::Ptt => vec![w([l + 40.0, ptt_button_y(t, ys), xs - 80.0, 20.0], Kind::Label(key_label("push_to_talk", "message.voicechat.activation_type.ptt")), Act::Ptt, true, None), back(false), next],
                     Step::Voice => {
                         // SVC's VoiceActivationOnboardingScreen.
                         let b = t + ys - 16.0 - 20.0 - 15.0;
@@ -1323,8 +1329,7 @@ impl Ui {
 
     /// A mouse button went down. True when the screen took it.
     pub fn press(&mut self, host: &dyn ClientHost, c: &mut Ctx, at: [f32; 2], button: i32, modifiers: u32) -> bool {
-        if self.listening {
-            self.listening = false;
+        if let Some(id) = self.listening.take() {
             if button == 0 {
                 return true;
             }
@@ -1333,7 +1338,7 @@ impl Ui {
                 2 => "key.mouse.middle".to_owned(),
                 n => format!("key.mouse.{}", n + 1),
             };
-            self.pending.push(Pending::BindPtt(name));
+            self.pending.push(Pending::Bind(id, name));
             return true;
         }
         if self.fields.mouse_pressed(host, at, button, modifiers).handled() {
@@ -1418,7 +1423,8 @@ impl Ui {
                 cfg.activation = if cfg.activation == Activation::Ptt { Activation::Voice } else { Activation::Ptt };
                 cfg.save("microphone_activation_type", if cfg.activation == Activation::Voice { "VOICE" } else { "PTT" });
             }
-            Act::Ptt => self.listening = true,
+            Act::Ptt => self.listening = Some("push_to_talk"),
+            Act::QuickVolumeKey => self.listening = Some(QUICK_VOLUME),
             Act::AudioType => {
                 let i = AudioType::ALL.iter().position(|a| *a == cfg.audio_type).unwrap_or(0);
                 cfg.audio_type = AudioType::ALL[(i + 1) % AudioType::ALL.len()];
@@ -1523,9 +1529,8 @@ impl Ui {
 
     /// A key went down over the screen. True when the screen took it (Escape then doesn't close).
     pub fn key(&mut self, host: &dyn ClientHost, key: &str, modifiers: u32) -> bool {
-        if self.listening {
-            self.listening = false;
-            self.pending.push(Pending::BindPtt(if key == "key.keyboard.escape" { "key.keyboard.unknown".to_owned() } else { key.to_owned() }));
+        if let Some(id) = self.listening.take() {
+            self.pending.push(Pending::Bind(id, if key == "key.keyboard.escape" { "key.keyboard.unknown".to_owned() } else { key.to_owned() }));
             return true;
         }
         if matches!(self.page, Page::CreateGroup | Page::Password(_)) && matches!(key, "key.keyboard.enter" | "key.keyboard.keypad.enter") {
@@ -1629,6 +1634,33 @@ fn member_icon(draw: &mut dyn DrawContext, id: Uuid, name: &str, at: [f32; 2], s
 
 /// SVC's group HUD (`GroupChatManager.renderIcons`): one 11-unit step per member, sorted by name,
 /// from `group_player_icon_pos` (negative counts from the far edge), scaled by `group_hud_icon_scale`.
+/// The quick player volume panel over the hotbar: the player's head and name, their volume,
+/// and a 0 to 400% bar with a tick at 100%.
+pub fn draw_quick_volume(draw: &mut dyn DrawContext, id: Uuid, name: &str, volume: f64) {
+    let [sw, sh] = draw.size();
+    let percent = format!("{:.0}%", volume * 100.0);
+    let (nw, pw) = (draw.text_width(name), draw.text_width(&percent));
+    let w = (nw + pw + 46.0).max(150.0);
+    let (x, y, h) = (((sw - w) / 2.0).floor(), sh - 86.0, 30.0);
+    draw.fill([x, y, w, h], 0xC010_1018);
+    for edge in [[x, y, w, 1.0], [x, y + h - 1.0, w, 1.0], [x, y, 1.0, h], [x + w - 1.0, y, 1.0, h]] {
+        draw.fill(edge, 0xFF50_5064);
+    }
+    head(draw, id, name, [x + 6.0, y + 7.0, 16.0, 16.0]);
+    draw.text(name, [x + 28.0, y + 5.0], 0xFFFF_FFFF, true);
+    let colour = match volume {
+        v if v < 0.995 => 0xFFFF_D24A,
+        v if v > 1.005 => 0xFF6E_E86E,
+        _ => 0xFFFF_FFFF,
+    };
+    draw.text(&percent, [x + w - 6.0 - pw, y + 5.0], colour, true);
+    let bar = [x + 28.0, y + 18.0, w - 34.0, 5.0];
+    draw.fill(bar, 0xFF2A_2A34);
+    let filled = (bar[2] * (volume / MAX_VOLUME).clamp(0.0, 1.0) as f32).round();
+    draw.fill([bar[0], bar[1], filled, bar[3]], colour);
+    draw.fill([bar[0] + (bar[2] / MAX_VOLUME as f32).round(), bar[1] - 1.0, 1.0, bar[3] + 2.0], 0xFFFF_FFFF);
+}
+
 pub fn draw_group_hud(draw: &mut dyn DrawContext, c: &Ctx) {
     let Some(group) = c.group else { return };
     let cfg = &*c.cfg;

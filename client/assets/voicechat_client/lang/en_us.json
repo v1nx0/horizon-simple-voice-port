@@ -145,11 +145,12 @@
   "message.voicechat.save_session": "Recording saved in %s",
   "message.voicechat.save_session_failed": "Couldn't save the recording: %s",
   "message.voicechat.open_folder": "Open folder",
-  "message.voicechat.quick_volume": "%s: %s",
+  "message.voicechat.quick_volume_key": "Volume key",
+  "message.voicechat.quick_volume_key.tooltip": "Hold this key and scroll while looking at a player to change their volume. Click, then press a key or mouse button; Escape turns it off.",
   "message.voicechat.storage_size": "About %s on disk so far.",
   "message.voicechat.recording.disabled": "Click to start recording.",
   "message.voicechat.recording.enabled": "Click to stop recording.",
-  "cloth_config.voicechat.config.recording_destination": "Recording destination",
+  "cloth_config.voicechat.config.recording_destination": "Recordings folder",
   "message.voicechat.default_folder": "Default",
   "message.voicechat.recording_folder.hint": "Type or paste a folder path."
 }
