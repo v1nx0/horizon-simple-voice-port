@@ -562,17 +562,9 @@ impl Hooks for VoicechatClientMod {
             let Some((id, _)) = quick_volume_target(&*host, c) else {
                 if c.quick_volume_logged.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(5)) {
                     c.quick_volume_logged = Some(std::time::Instant::now());
-                    let drawn: Vec<String> = c
-                        .seen_players
-                        .iter()
-                        .filter(|(_, (_, t))| t.elapsed() < std::time::Duration::from_millis(500))
-                        .map(|(name, (at, _))| {
-                            let voice = c.states.values().any(|s| &s.name == name && !s.disconnected);
-                            format!("{name} at {:.1} {:.1} {:.1}{}", at[0], at[1], at[2], if voice { "" } else { " (no voice chat)" })
-                        })
-                        .collect();
-                    let me = host.camera().map(|cam| format!("{:.1} {:.1} {:.1} yaw {:.0} pitch {:.0}", cam.position[0], cam.position[1], cam.position[2], cam.yaw, cam.pitch)).unwrap_or_default();
-                    log::info!("Quick volume: no voice chat player in the crosshair ({} with voice chat; camera {me}; drawn: {})", c.states.len().saturating_sub(1), drawn.join(", "));
+                    let drawn = c.seen_players.values().filter(|(_, t)| t.elapsed() < std::time::Duration::from_millis(500)).count();
+                    // No names or positions: logs get shared, and positions give bases away.
+                    log::info!("Quick volume: no voice chat player in the crosshair ({} with voice chat, {drawn} drawn)", c.states.len().saturating_sub(1));
                 }
                 return None;
             };

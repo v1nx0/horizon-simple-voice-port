@@ -1634,41 +1634,37 @@ fn member_icon(draw: &mut dyn DrawContext, id: Uuid, name: &str, at: [f32; 2], s
 
 /// SVC's group HUD (`GroupChatManager.renderIcons`): one 11-unit step per member, sorted by name,
 /// from `group_player_icon_pos` (negative counts from the far edge), scaled by `group_hud_icon_scale`.
-/// The quick player volume panel over the hotbar: the player's head and name, their volume,
-/// and a 0 to 400% bar with a tick at 100%.
+/// The quick player volume panel over the hotbar, drawn like a vanilla tooltip: the player's
+/// head and name, their volume, and a boss bar style 0 to 400% bar with a mark at 100%.
 pub fn draw_quick_volume(draw: &mut dyn DrawContext, id: Uuid, name: &str, volume: f64) {
     let [sw, sh] = draw.size();
     let percent = format!("{:.0}%", volume * 100.0);
     let (nw, pw) = (draw.text_width(name), draw.text_width(&percent));
-    let w = (nw + pw + 46.0).max(150.0);
-    let (x, y, h) = (((sw - w) / 2.0).floor(), sh - 86.0, 30.0);
-    draw.fill([x, y, w, h], 0xC010_1018);
-    for edge in [[x, y, w, 1.0], [x, y + h - 1.0, w, 1.0], [x, y, 1.0, h], [x + w - 1.0, y, 1.0, h]] {
-        draw.fill(edge, 0xFF50_5064);
-    }
-    // The game closed once with this panel up (2026-12-19, cause unknown): log around the
-    // first head drawn, so a repeat shows whether the head is to blame.
-    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let first = !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed);
-    if first {
-        log::info!("Quick volume panel: drawing {name}'s head");
-    }
-    head(draw, id, name, [x + 6.0, y + 7.0, 16.0, 16.0]);
-    if first {
-        log::info!("Quick volume panel: head drawn");
-    }
-    draw.text(name, [x + 28.0, y + 5.0], 0xFFFF_FFFF, true);
-    let colour = match volume {
-        v if v < 0.995 => 0xFFFF_D24A,
-        v if v > 1.005 => 0xFF6E_E86E,
-        _ => 0xFFFF_FFFF,
+    // The content area; vanilla's tooltip sprites add 12 px of frame and shadow around it.
+    let (w, h) = ((nw + pw + 28.0).max(120.0), 24.0);
+    let (x, y) = (((sw - w) / 2.0).floor(), sh - 59.0 - h);
+    let around = [x - 12.0, y - 12.0, w + 24.0, h + 24.0];
+    draw.gui_nine_slice("gui/sprites/tooltip/background", around, WHITE);
+    draw.gui_nine_slice("gui/sprites/tooltip/frame", around, WHITE);
+    head(draw, id, name, [x, y, 16.0, 16.0]);
+    draw.text(name, [x + 20.0, y + 4.0], 0xFFFF_FFFF, true);
+    // Vanilla's chat colours: yellow quieter, green louder.
+    let (colour, bar) = match volume {
+        v if v < 0.995 => (0xFFFF_FF55, "yellow"),
+        v if v > 1.005 => (0xFF55_FF55, "green"),
+        _ => (0xFFFF_FFFF, "white"),
     };
-    draw.text(&percent, [x + w - 6.0 - pw, y + 5.0], colour, true);
-    let bar = [x + 28.0, y + 18.0, w - 34.0, 5.0];
-    draw.fill(bar, 0xFF2A_2A34);
-    let filled = (bar[2] * (volume / MAX_VOLUME).clamp(0.0, 1.0) as f32).round();
-    draw.fill([bar[0], bar[1], filled, bar[3]], colour);
-    draw.fill([bar[0] + (bar[2] / MAX_VOLUME as f32).round(), bar[1] - 1.0, 1.0, bar[3] + 2.0], 0xFFFF_FFFF);
+    draw.text(&percent, [x + w - pw, y + 4.0], colour, true);
+    let r = [x, y + 19.0, w, 5.0];
+    let filled = (r[2] * (volume / MAX_VOLUME).clamp(0.0, 1.0) as f32).round();
+    // The boss bar's sprites are 182 by 5: stretched to the bar, the fill cut to the volume.
+    if !draw.sprite(&format!("gui/sprites/boss_bar/{bar}_background"), [0.0, 0.0, 182.0, 5.0], r, None) {
+        draw.fill(r, 0xFF20_2020);
+    }
+    if filled > 0.0 && !draw.sprite(&format!("gui/sprites/boss_bar/{bar}_progress"), [0.0, 0.0, 182.0 * filled / r[2], 5.0], [r[0], r[1], filled, 5.0], None) {
+        draw.fill([r[0], r[1], filled, 5.0], colour);
+    }
+    draw.fill([r[0] + (r[2] / MAX_VOLUME as f32).round(), r[1] - 1.0, 1.0, 7.0], 0xFFFF_FFFF);
 }
 
 pub fn draw_group_hud(draw: &mut dyn DrawContext, c: &Ctx) {
