@@ -4,7 +4,7 @@
 use uuid::Uuid;
 
 pub const COMPATIBILITY_VERSION: i32 = 21;
-pub const MOD_COMPATIBLE_VERSION: &str = "2.6.x";
+pub const MOD_COMPATIBLE_VERSION: &str = "2.7.x";
 pub const MOD_NAME: &str = "Simple Voice Chat";
 pub const MOD_VERSION: &str = "2.7.0-pre2+26.4";
 

@@ -37,7 +37,7 @@ A Rust port of [Simple Voice Chat](https://github.com/henkelmax/simple-voice-cha
 | Mod | Side | What it does |
 | --- | --- | --- |
 | `voicechat.hmod` | server | The voice server, on a dedicated server or inside your own game for singleplayer and LAN worlds. Players join with the normal Simple Voice Chat client mod (2.7.x, or 2.5.x / 2.6.x with `backwards_compatibility`) or with the client mod below, and the Horizon server relays their voice. |
-| `voicechat_client.hmod` | client | The voice client for Horizon players. Works with this server mod and with Java servers running Simple Voice Chat 2.7. |
+| `voicechat_client.hmod` | client | The voice client for Horizon players. Works with this server mod and with Java servers running Simple Voice Chat 2.4 to 2.7. |
 
 `e2e/` is a test-only crate that runs the client against the server code over real UDP.
 
