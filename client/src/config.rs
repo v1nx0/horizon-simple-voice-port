@@ -298,12 +298,22 @@ fn parse_names(text: &str) -> HashMap<Uuid, String> {
 /// A volume file's entries; bad numbers are skipped, as SVC's `VolumeConfigBase` does.
 fn volumes(path: &Path) -> HashMap<String, f64> {
     let text = std::fs::read_to_string(path).unwrap_or_default();
-    crate::props::parse_properties(&text).into_iter().filter_map(|(k, v)| Some((k, v.trim().parse().ok()?))).collect()
+    // Rust reads "NaN" and "inf" as numbers: a hand-edited file would make a player silent
+    // (or deafening) and the quick volume wheel would save the NaN back.
+    crate::props::parse_properties(&text).into_iter().filter_map(|(k, v)| Some((k, v.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)?))).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volumes_skip_non_numbers() {
+        let path = std::env::temp_dir().join("vc-volumes-test.properties");
+        std::fs::write(&path, "a=NaN\nb=inf\nc=-1\nd=1.500\ne=x\n").unwrap();
+        let v = volumes(&path);
+        assert_eq!((v.len(), v.get("d")), (1, Some(&1.5)));
+    }
 
     #[test]
     fn username_cache_round_trips_gson_json() {
