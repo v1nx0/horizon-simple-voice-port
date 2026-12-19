@@ -527,7 +527,7 @@ impl Hooks for VoicechatClientMod {
             ("voice_chat_adjust_volumes", "key.keyboard.unknown"),
             ("voice_chat_toggle_recording", "key.keyboard.unknown"),
             // Ours, not SVC's: hold and scroll while looking at a player to set their volume.
-            (QUICK_VOLUME, "key.keyboard.g"),
+            (QUICK_VOLUME, "key.keyboard.left.alt"),
         ] {
             r.register_key_mapping(
                 KeyRegistration::new(id, key).label(&format!("key.{id}")).modifiers(ClientModifiers::default()).category("key.category.voicechat.voicechat").context(KeyConflictContext::InGame),
@@ -1054,18 +1054,19 @@ impl Hooks for VoicechatClientMod {
         // after a change.
         let recent = with_client(|c| c.quick_volume_changed.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500)));
         if (recent || held(host, QUICK_VOLUME)) && host.hud_mode() == mod_api::HudMode::AllVisible {
-            let line = with_client(|c| match quick_volume_target(host, c) {
-                Some((id, name)) => {
-                    let percent = format!("{:.0}%", c.config(host).player_volume(id) * 100.0);
-                    crate::screen::tr(host, "message.voicechat.quick_volume", &[&name, &percent])
-                }
-                None => crate::screen::tr(host, "message.voicechat.quick_volume_aim", &[]),
+            // Only over a player: Alt is also held for Alt+Tab and the debug overlay.
+            let line = with_client(|c| {
+                let (id, name) = quick_volume_target(host, c)?;
+                let percent = format!("{:.0}%", c.config(host).player_volume(id) * 100.0);
+                Some(crate::screen::tr(host, "message.voicechat.quick_volume", &[&name, &percent]))
             });
+            if let Some(line) = line {
             let [w, h] = draw.size();
             let tw = draw.text_width(&line);
             let (x, y) = (((w - tw) / 2.0).floor(), h - 72.0);
             draw.fill([x - 3.0, y - 3.0, tw + 6.0, 14.0], 0x9000_0000);
             draw.text(&line, [x, y], 0xFFFF_FFFF, true);
+            }
         }
         if let Some(lines) = with_client(|c| c.debug.then(|| debug_lines(host, c))) {
             // SVC's DebugOverlay.drawRight: right-aligned from y 25, a 1 px grey backing per line.
