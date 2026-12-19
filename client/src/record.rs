@@ -182,7 +182,8 @@ fn drain(t: &mut Track) -> Result<(), String> {
 /// SVC's `RECORDING_FILE_REPLACE_REGEX`: anything but letters, digits, `-`, `_` and spaces becomes `_`.
 /// Windows device names (`CON`, `NUL`, `COM1`...) get a trailing `_`: `CON.mp3` would be the console.
 fn file_name(name: &str) -> String {
-    let mut out: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' ') { c } else { '_' }).collect();
+    // A server can send names far longer than a file name may be.
+    let mut out: String = name.chars().take(64).map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' ') { c } else { '_' }).collect();
     let upper = out.trim_end().to_ascii_uppercase();
     let device = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (upper.len() == 4 && (upper.starts_with("COM") || upper.starts_with("LPT")) && upper.as_bytes()[3].is_ascii_digit());
@@ -241,6 +242,11 @@ mod tests {
     }
 
     /// LAME's `-q` here: the full search (2) codes closer to the input than no shaping (9).
+    #[test]
+    fn long_names_fit_a_file_name() {
+        assert_eq!(file_name(&"x".repeat(300)).len(), 64);
+    }
+
     #[test]
     fn quality_setting_changes_the_coding() {
         let pcm: Vec<f32> = (0..48_000 * 2 * 2).map(|i| {

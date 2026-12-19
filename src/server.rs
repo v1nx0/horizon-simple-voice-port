@@ -680,6 +680,9 @@ impl Voice {
             core.udp_limit.remove(&player);
             core.states.remove(&player);
             core.login_checks.retain(|(_, p)| *p != player);
+            // Per-player cooldown keys end with the player's id.
+            let id = player.to_string();
+            core.cooldowns.retain(|k, _| !k.ends_with(&id));
             core.players.remove(&player).map(|p| p.name)
         };
         self.send_to_all(game, &ToClient::RemovePlayerState(player));

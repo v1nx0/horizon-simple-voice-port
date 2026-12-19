@@ -119,7 +119,7 @@ impl Mixer {
                 None => s.playing = false,
             }
         }
-        out.map(|v| v.clamp(-1.0, 1.0))
+        out.map(|v| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 })
     }
 
     /// Fills interleaved device frames of `channels` at `rate`.

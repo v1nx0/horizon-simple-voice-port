@@ -175,7 +175,11 @@ fn application(codec: Codec) -> Application {
 pub fn spatial_gain(listener: [f64; 3], yaw: f32, src: [f64; 3], max: f32, pan: bool) -> [f32; 2] {
     let d = [src[0] - listener[0], src[1] - listener[1], src[2] - listener[2]];
     let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    // A server can send a NaN or infinite position, or a distance of 0: silence, never NaN audio.
     let att = (1.0 - dist / max as f64).clamp(0.0, 1.0) as f32;
+    if !att.is_finite() {
+        return [0.0; 2];
+    }
     let yaw = (yaw as f64).to_radians();
     let pan = if pan && dist > 1e-3 { ((d[0] * -yaw.cos() + d[2] * -yaw.sin()) / dist) as f32 } else { 0.0 };
     let side = |p: f32| (((1.0 + p) * 0.5).sqrt() * std::f32::consts::SQRT_2).min(1.0) * att;
@@ -621,6 +625,14 @@ pub fn level_db(frame: &[f32]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bad_positions_and_distances_are_silent() {
+        let at = [0.0, 64.0, 0.0];
+        assert_eq!(spatial_gain(at, 0.0, [f64::NAN, 64.0, 0.0], 48.0, true), [0.0; 2]);
+        assert_eq!(spatial_gain(at, 0.0, at, 0.0, true), [0.0; 2]);
+        assert_eq!(spatial_gain(at, 0.0, [f64::INFINITY, 64.0, 0.0], 48.0, false), [0.0; 2]);
+    }
 
     #[test]
     fn gains_pan_by_side_and_fade_with_distance() {
