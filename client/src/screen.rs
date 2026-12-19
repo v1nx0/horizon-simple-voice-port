@@ -1634,27 +1634,37 @@ fn member_icon(draw: &mut dyn DrawContext, id: Uuid, name: &str, at: [f32; 2], s
 
 /// SVC's group HUD (`GroupChatManager.renderIcons`): one 11-unit step per member, sorted by name,
 /// from `group_player_icon_pos` (negative counts from the far edge), scaled by `group_hud_icon_scale`.
-/// The quick player volume panel over the hotbar: the player's name, their volume, and a
-/// 0 to 400% bar with a tick at 100%.
-// No head here: the game closed with it in the HUD on Donut SMP (2026-12-19).
-pub fn draw_quick_volume(draw: &mut dyn DrawContext, name: &str, volume: f64) {
+/// The quick player volume panel over the hotbar: the player's head and name, their volume,
+/// and a 0 to 400% bar with a tick at 100%.
+pub fn draw_quick_volume(draw: &mut dyn DrawContext, id: Uuid, name: &str, volume: f64) {
     let [sw, sh] = draw.size();
     let percent = format!("{:.0}%", volume * 100.0);
     let (nw, pw) = (draw.text_width(name), draw.text_width(&percent));
-    let w = (nw + pw + 24.0).max(150.0);
+    let w = (nw + pw + 46.0).max(150.0);
     let (x, y, h) = (((sw - w) / 2.0).floor(), sh - 86.0, 30.0);
     draw.fill([x, y, w, h], 0xC010_1018);
     for edge in [[x, y, w, 1.0], [x, y + h - 1.0, w, 1.0], [x, y, 1.0, h], [x + w - 1.0, y, 1.0, h]] {
         draw.fill(edge, 0xFF50_5064);
     }
-    draw.text(name, [x + 6.0, y + 5.0], 0xFFFF_FFFF, true);
+    // The game closed once with this panel up (2026-12-19, cause unknown): log around the
+    // first head drawn, so a repeat shows whether the head is to blame.
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let first = !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed);
+    if first {
+        log::info!("Quick volume panel: drawing {name}'s head");
+    }
+    head(draw, id, name, [x + 6.0, y + 7.0, 16.0, 16.0]);
+    if first {
+        log::info!("Quick volume panel: head drawn");
+    }
+    draw.text(name, [x + 28.0, y + 5.0], 0xFFFF_FFFF, true);
     let colour = match volume {
         v if v < 0.995 => 0xFFFF_D24A,
         v if v > 1.005 => 0xFF6E_E86E,
         _ => 0xFFFF_FFFF,
     };
     draw.text(&percent, [x + w - 6.0 - pw, y + 5.0], colour, true);
-    let bar = [x + 6.0, y + 18.0, w - 12.0, 5.0];
+    let bar = [x + 28.0, y + 18.0, w - 34.0, 5.0];
     draw.fill(bar, 0xFF2A_2A34);
     let filled = (bar[2] * (volume / MAX_VOLUME).clamp(0.0, 1.0) as f32).round();
     draw.fill([bar[0], bar[1], filled, bar[3]], colour);
