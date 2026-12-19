@@ -72,7 +72,9 @@ fn aimed_target(host: &dyn ClientHost, c: &Client) -> Option<(Uuid, String)> {
         let drawn = c.seen_players.get(&s.name).filter(|(_, t)| t.elapsed() < std::time::Duration::from_millis(500)).map(|(at, _)| *at);
         Some((s.uuid, drawn.or_else(|| host.player(s.uuid.as_u128())?.entity().eye_position(host))?))
     });
-    let id = aimed_at(eye, cam.yaw, cam.pitch, players)?;
+    // The front view's camera faces us: aim the way we look, as the crosshair would.
+    let (yaw, pitch) = if host.camera_type() == mod_api::CameraType::ThirdPersonFront { (cam.yaw + 180.0, -cam.pitch) } else { (cam.yaw, cam.pitch) };
+    let id = aimed_at(eye, yaw, pitch, players)?;
     Some((id, c.states.get(&id).map(|s| s.name.clone()).unwrap_or_default()))
 }
 
@@ -575,10 +577,11 @@ impl Hooks for VoicechatClientMod {
     /// instead of moving the hotbar.
     fn mouse_scrolling(&self, host: &mut dyn ClientHost, event: &mut MouseScrollingEvent) -> Flow {
         let steps = event.accumulated[1];
-        if steps == 0 || !held(&*host, QUICK_VOLUME) {
+        // With a screen open (a chest, chat) the wheel is the screen's.
+        if steps == 0 || !held(&*host, QUICK_VOLUME) || host.current_screen().is_some() {
             return Flow::Continue;
         }
-        let changed = with_client(|c| {
+        with_client(|c| {
             let Some((id, _)) = quick_volume_target(&*host, c) else {
                 if c.quick_volume_logged.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(5)) {
                     c.quick_volume_logged = Some(std::time::Instant::now());
@@ -594,7 +597,8 @@ impl Hooks for VoicechatClientMod {
             c.quick_volume_changed = Some(std::time::Instant::now());
             Some(())
         });
-        if changed.is_some() { Flow::Cancel } else { Flow::Continue }
+        // Held, the wheel is ours even with nobody in sight: no hotbar slot changes by mistake.
+        Flow::Cancel
     }
 
     fn mouse_button_pre(&self, _: &mut dyn ClientHost, event: &mut MouseButtonPreEvent) -> Flow {
@@ -1103,7 +1107,7 @@ impl Hooks for VoicechatClientMod {
             // Let go and the popup gone: the next hold looks for a player again.
             with_client(|c| (c.quick_volume_lock, c.quick_volume_was_held) = (None, false));
         }
-        if (recent || held(host, QUICK_VOLUME)) && host.hud_mode() == mod_api::HudMode::AllVisible {
+        if (recent || held(host, QUICK_VOLUME)) && host.hud_mode() == mod_api::HudMode::AllVisible && host.current_screen().is_none() {
             // Only over a player: Alt is also held for Alt+Tab and the debug overlay.
             let target = with_client(|c| {
                 let (id, name) = quick_volume_target(host, c)?;
