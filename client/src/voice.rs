@@ -238,8 +238,10 @@ impl Session {
     /// Recomputes every speaker's gains from the listener and forgets silent ones.
     /// `channel_volume` is the per-player (or other sounds') multiplier from the volumes screen.
     pub fn update_positions(&self, listener: [f64; 3], yaw: f32, volume: f32, pan: bool, mut player_at: impl FnMut(Uuid) -> Option<[f64; 3]>, channel_volume: impl Fn(Uuid, Option<&str>) -> f32) {
+        // Speakers before mixer, as `on_sound` does: the other order froze the game for good.
+        let mut speakers = self.speakers.lock().unwrap_or_else(|e| e.into_inner());
         let mut mixer = self.mixer.lock().unwrap_or_else(|e| e.into_inner());
-        self.speakers.lock().unwrap_or_else(|e| e.into_inner()).retain(|id, sp| {
+        speakers.retain(|id, sp| {
             if sp.heard.elapsed() > Duration::from_secs(10) {
                 mixer.remove(*id);
                 return false;

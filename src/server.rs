@@ -726,7 +726,10 @@ impl Voice {
                 log::info!("Received secret request of {name} ({compatibility_version})");
                 let compatible = {
                     let mut core = self.core();
-                    core.compatibility.insert(player, compatibility_version);
+                    // A retry as an older version changes nothing once a secret went out in the first one.
+                    if !core.secret_of.contains_key(&player) {
+                        core.compatibility.insert(player, compatibility_version);
+                    }
                     core.is_compatible(&player)
                 };
                 if !compatible {
@@ -931,25 +934,27 @@ impl Voice {
         }
     }
 
-    fn join_group(&self, game: &mut dyn Game, group_id: Uuid, player: Uuid, password: Option<&str>) {
+    /// False when the password was wrong.
+    fn join_group(&self, game: &mut dyn Game, group_id: Uuid, player: Uuid, password: Option<&str>) -> bool {
         let (switching, wrong_password) = {
             let core = self.core();
-            let Some(group) = core.groups.get(&group_id) else { return };
+            let Some(group) = core.groups.get(&group_id) else { return true };
             let state = core.states.get(&player);
             if state.is_some_and(|s| s.group == Some(group_id)) {
-                return;
+                return true;
             }
             (state.is_some_and(|s| s.group.is_some()), group.password.as_deref().is_some_and(|p| Some(p) != password))
         };
         if wrong_password {
             self.send_to_client(game, player, &ToClient::JoinedGroup { group: None, wrong_password: true });
-            return;
+            return false;
         }
         self.set_group(game, player, Some(group_id));
         self.send_to_client(game, player, &ToClient::JoinedGroup { group: Some(group_id), wrong_password: false });
         if switching {
             self.cleanup_groups(game);
         }
+        true
     }
 
     fn leave_group(&self, game: &mut dyn Game, player: Uuid) {
@@ -977,7 +982,7 @@ impl Voice {
         let mut names: Vec<String> = self.core().groups.values().map(|g| g.name.clone()).collect();
         names.sort();
         names.dedup();
-        names.into_iter().map(|s| if s.contains(' ') { format!("\"{s}\"") } else { s }).collect()
+        names.iter().map(|s| escape_if_required(s)).collect()
     }
 
     // ------------------------------------------------------------ /voicechat
@@ -1096,8 +1101,10 @@ impl Voice {
         match found.as_slice() {
             [] => game.feedback(source, Text::translatable("message.voicechat.group_does_not_exist", &[]), true),
             [g] => {
-                self.join_group(game, g.id, me, password);
-                game.feedback(source, Text::translatable("message.voicechat.join_successful", &[Text::literal(&g.name).color("gray")]), false);
+                // On a wrong password the client says so itself.
+                if self.join_group(game, g.id, me, password) {
+                    game.feedback(source, Text::translatable("message.voicechat.join_successful", &[Text::literal(&g.name).color("gray")]), false);
+                }
             }
             _ => game.feedback(source, Text::translatable("message.voicechat.group_name_not_unique", &[]), true),
         }

@@ -297,7 +297,7 @@ fn parse_names(text: &str) -> HashMap<Uuid, String> {
 
 /// A volume file's entries; bad numbers are skipped, as SVC's `VolumeConfigBase` does.
 fn volumes(path: &Path) -> HashMap<String, f64> {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let text = crate::props::read(path).unwrap_or_default();
     // Rust reads "NaN" and "inf" as numbers: a hand-edited file would make a player silent
     // (or deafening) and the quick volume wheel would save the NaN back.
     crate::props::parse_properties(&text).into_iter().filter_map(|(k, v)| Some((k, v.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)?))).collect()

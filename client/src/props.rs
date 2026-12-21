@@ -11,8 +11,19 @@ pub struct Entry {
     pub comments: &'static [&'static str],
 }
 
+/// A config file's text, empty when there is none yet. Bytes that aren't UTF-8 are read as
+/// Latin-1, Java's old encoding for these files.
+pub fn read(path: &Path) -> std::io::Result<String> {
+    match std::fs::read(path) {
+        Ok(b) => Ok(String::from_utf8(b).unwrap_or_else(|e| e.as_bytes().iter().map(|&b| b as char).collect())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e),
+    }
+}
+
 pub fn load(path: &Path, header: &[String], entries: &[Entry]) -> HashMap<&'static str, String> {
-    let existing = std::fs::read_to_string(path).map(|t| parse_properties(&t)).unwrap_or_default();
+    let text = read(path);
+    let existing = text.as_deref().map(parse_properties).unwrap_or_default();
     let mut out = String::new();
     for h in header {
         out += &format!("# {h}\n");
@@ -26,6 +37,10 @@ pub fn load(path: &Path, header: &[String], entries: &[Entry]) -> HashMap<&'stat
         out += &format!("{}={}\n", e.key, escape(&v));
         values.insert(e.key, v);
     }
+    if let Err(e) = text {
+        log::warn!("Can't read config {}, using defaults and leaving it as it is: {e}", path.display());
+        return values;
+    }
     // Rewrite so new keys and comments appear, like ConfigBuilder does on load.
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -38,7 +53,10 @@ pub fn load(path: &Path, header: &[String], entries: &[Entry]) -> HashMap<&'stat
 
 /// Changes one saved value in place, keeping the file's comments and order.
 pub fn set(path: &Path, key: &str, value: &str) {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let text = match read(path) {
+        Ok(t) => t,
+        Err(e) => return log::warn!("Can't read config {}, so {key} was not saved: {e}", path.display()),
+    };
     let line = format!("{key}={}", escape(value));
     let is_key = |l: &str| {
         let l = l.trim_start();

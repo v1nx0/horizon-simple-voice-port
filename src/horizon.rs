@@ -196,7 +196,7 @@ fn server_properties(host: &dyn ServerHost) -> (u16, String) {
 
 /// The client config's `run_local_server` (default on), read by a singleplayer or LAN host.
 fn run_local_server(dir: &std::path::Path) -> bool {
-    let text = std::fs::read_to_string(dir.join("voicechat-client.properties")).unwrap_or_default();
+    let text = crate::props::read(&dir.join("voicechat-client.properties")).unwrap_or_default();
     crate::props::parse_properties(&text).get("run_local_server").is_none_or(|v| v.trim() != "false")
 }
 
@@ -336,10 +336,9 @@ impl Hooks for VoicechatMod {
             "voicechat",
             "voicechat help",
             "voicechat invite <target:player>",
-            // shortcut: `word`, not SVC's quotable string (this SDK has no such kind), so a group name with
-            // spaces joins by its UUID, as SVC's own chat links do; upgrade when Horizon adds a quoted kind.
-            "voicechat join <group:word>",
-            "voicechat join <group:word> <password:word>",
+            // `string` is one word or a quoted phrase, like SVC's.
+            "voicechat join <group:string>",
+            "voicechat join <group:string> <password:string>",
             "voicechat leave",
         ] {
             event.commands.push(mod_api::Command::new(usage));

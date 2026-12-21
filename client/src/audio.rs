@@ -103,9 +103,11 @@ impl Mixer {
     fn next_frame(&mut self) -> [f32; 2] {
         let mut out = [0.0f32; 2];
         let start = self.start_frames;
+        let wait = std::time::Duration::from_millis(20 * start as u64);
         for s in self.sources.values_mut() {
             if !s.playing {
-                s.playing = s.buf.len() >= start * FRAME;
+                // Or it waited as long as a full buffer takes: the end of a sentence, nothing more comes.
+                s.playing = s.buf.len() >= start * FRAME || (!s.buf.is_empty() && s.pushed.is_some_and(|t| t.elapsed() >= wait));
             }
             if !s.playing {
                 continue;

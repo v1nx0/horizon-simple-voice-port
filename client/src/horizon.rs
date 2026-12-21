@@ -217,6 +217,35 @@ impl Client {
         self.categories.clear();
     }
 
+    /// The voice server went silent: start over, but it still has us in our group.
+    fn timed_out(&mut self) {
+        let group = self.group;
+        self.reset();
+        self.group = group;
+    }
+
+    /// An SVC 2.6.x server doesn't send us our own state: put ourselves in the group so the
+    /// group screen and HUD show our head. A state from the server replaces this one.
+    fn set_group(&mut self, group: Option<Uuid>) {
+        self.group = group;
+        if let Some(own) = self.own {
+            // shortcut: the client API has no own-name call, so the name comes from SVC's username cache; empty until a server has sent it once.
+            let name = self.config.as_ref().and_then(|c| c.usernames.get(&own)).cloned().unwrap_or_default();
+            let s = self.states.entry(own).or_insert_with(|| PlayerState { disconnected: false, ..PlayerState::default_disconnected(own, &name) });
+            s.group = group;
+        }
+    }
+
+    /// The secret says who we are. The states came just before it, ours with the group the
+    /// server has us in (after a reconnect it sends no `joined_group`).
+    fn set_own(&mut self, own: Uuid) {
+        self.own = Some(own);
+        self.group = self.states.get(&own).map_or(self.group, |s| s.group);
+        if self.group.is_some() {
+            self.set_group(self.group);
+        }
+    }
+
     /// SVC's `canEnable`: connected, with a speaker.
     fn can_enable(&self) -> bool {
         self.config.as_ref().is_some_and(|c| c.onboarding_finished) && self.session.is_some() && self.audio.as_ref().is_some_and(Audio::speaker_ok)
@@ -485,8 +514,12 @@ fn on_secret(host: &mut dyn ClientHost, data: &[u8]) {
         // The layout says 21 or older; a late answer to an earlier 21 request can follow a 20 one.
         c.answered_version = Some(if init.legacy { c.asked_version.min(20) } else { COMPATIBILITY_VERSION });
         c.legacy = init.legacy;
+        if !init.legacy {
+            // Our retry as 20 went unused: this server's packets are in 21's format.
+            c.asked_version = COMPATIBILITY_VERSION;
+        }
         c.joined_at.get_or_insert_with(std::time::Instant::now);
-        c.own = Some(init.player_uuid);
+        c.set_own(init.player_uuid);
         c.groups_enabled = init.groups_enabled;
         if !c.config(host).onboarding_finished {
             set_up_hint(host);
@@ -645,14 +678,15 @@ impl Hooks for VoicechatClientMod {
         }
         // After the secret, its format says the version. Before it, the server sends states, groups
         // and categories in the version it accepted, which is the one asked, except that some 2.6
-        // servers (Donut SMP) accept a request as 21 and still send 2.6's format.
+        // servers (Donut SMP) accept a request as 21 and still send 2.6's format, and a slow one
+        // answers our first request, as 21, after we retried as 20.
         let version = with_client(|c| match (c.legacy, c.asked_version) {
             (true, _) => c.answered_version.unwrap_or(20).min(20),
             (false, 0) => COMPATIBILITY_VERSION,
             (false, asked) => asked,
         });
         let decoded = FromServer::decode(&p.channel, &p.data, version)
-            .or_else(|e| if version == COMPATIBILITY_VERSION { FromServer::decode(&p.channel, &p.data, 20) } else { Err(e) });
+            .or_else(|_| FromServer::decode(&p.channel, &p.data, if version == COMPATIBILITY_VERSION { 20 } else { COMPATIBILITY_VERSION }));
         let msg = match decoded {
             Ok(Some(m)) => m,
             Ok(None) => return,
@@ -717,16 +751,7 @@ impl Hooks for VoicechatClientMod {
             }
             FromServer::JoinedGroup { group, wrong_password } => {
                 if !wrong_password {
-                    c.group = group;
-                    // An SVC 2.6.x server doesn't send us our own state: put ourselves in the
-                    // group so the group screen and HUD show our head. A state from the server
-                    // replaces this one.
-                    if let Some(own) = c.own {
-                        // shortcut: the client API has no own-name call, so the name comes from SVC's username cache; empty until a server has sent it once.
-                        let name = c.config(host).usernames.get(&own).cloned().unwrap_or_default();
-                        let s = c.states.entry(own).or_insert_with(|| PlayerState { disconnected: false, ..PlayerState::default_disconnected(own, &name) });
-                        s.group = group;
-                    }
+                    c.set_group(group);
                     let known = group.is_some_and(|g| c.groups.contains_key(&g));
                     if let Some(ui) = &mut c.ui {
                         ui.joined(group, known);
@@ -959,7 +984,7 @@ impl Hooks for VoicechatClientMod {
             }
             if c.session.as_ref().is_some_and(Session::timed_out) {
                 log::info!("Voice connection timed out; reconnecting");
-                c.reset();
+                c.timed_out();
                 return;
             }
             let (Some(mic), Some(cfg), Some(s)) = (c.mic_settings(), c.config.as_ref(), c.session.as_ref()) else { return };
@@ -1291,5 +1316,33 @@ mod protocol_tests {
         let p = super::protocol_of;
         assert_eq!((p("2.6.x"), p("2.5.30"), p("1.20.4-2.4.32"), p("1.21.11-2.7.0")), (Some(20), Some(18), Some(17), Some(21)));
         assert_eq!((p("2.3.1"), p("weird")), (None, None));
+    }
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+
+    #[test]
+    fn the_group_survives_a_voice_timeout() {
+        let (me, group) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut c = Client::default();
+        c.set_own(me);
+        c.set_group(Some(group));
+        // SVC 2.6.x sends no state of ours: the group we remember stays, with us in it.
+        c.timed_out();
+        c.set_own(me);
+        assert_eq!((c.group, c.states[&me].group), (Some(group), Some(group)));
+        // Otherwise the server's word counts: moved to another group, or out of it, meanwhile.
+        for now in [Some(Uuid::from_u128(3)), None] {
+            c.timed_out();
+            c.states.insert(me, PlayerState { group: now, ..PlayerState::default_disconnected(me, "me") });
+            c.set_own(me);
+            assert_eq!(c.group, now);
+        }
+        // A real leave forgets it.
+        c.set_group(Some(group));
+        c.reset();
+        assert_eq!(c.group, None);
     }
 }

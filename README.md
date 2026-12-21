@@ -200,7 +200,6 @@ The first request asks as 21. A server on another version answers "incompatible"
 - **Java plugin API and its volume categories:** Horizon has no Java plugins, so the server never sends categories.
 - **Proxy support** (Velocity/BungeeCord sniffing).
 - **IPv6 clients:** the wildcard bind is IPv4 only.
-- **Quoted group names in `/voicechat join`:** Horizon has no quotable string argument, so a group name with spaces is joined by its UUID. SVC's own chat links already do this.
 
 **Client:**
 

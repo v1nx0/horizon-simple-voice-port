@@ -1,0 +1,311 @@
+//! Bugs that were found and fixed, each as a test of the right behaviour.
+
+use mod_voicechat_client::audio::FRAME;
+use mod_voicechat_client::config::Activation;
+use mod_voicechat_client::proto::*;
+use mod_voicechat_client::secret::Secret;
+use mod_voicechat_client::voice::{MicSettings, Session};
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+use voicechat_e2e::config::{ServerConfig, Translations};
+use voicechat_e2e::server::{Game, Permission, PlayerSnapshot, Source, Voice};
+use voicechat_e2e::text::Text;
+
+#[derive(Default)]
+struct FakeGame {
+    players: Vec<Uuid>,
+    sent: Vec<(Uuid, String, Vec<u8>)>,
+    feedback: Vec<String>,
+}
+
+impl Game for FakeGame {
+    fn online_players(&self) -> Vec<Uuid> { self.players.clone() }
+    fn player_name(&self, p: Uuid) -> Option<String> { Some(format!("P{}", p.as_u128())) }
+    fn display_name(&self, p: Uuid) -> Text { Text::literal(&format!("P{}", p.as_u128())) }
+    fn has_permission(&mut self, _: Uuid, _: Permission) -> bool { true }
+    fn send_payload(&mut self, p: Uuid, ch: &str, body: Vec<u8>) { self.sent.push((p, ch.to_owned(), body)); }
+    fn system_message(&mut self, _: Uuid, t: Text) { self.feedback.push(t.key().to_owned()); }
+    fn overlay_message(&mut self, _: Uuid, t: Text) { self.feedback.push(t.key().to_owned()); }
+    fn kick(&mut self, _: Uuid, _: Text) {}
+    fn feedback(&mut self, _: Source, t: Text, _: bool) { self.feedback.push(t.key().to_owned()); }
+}
+
+fn snap(id: Uuid) -> PlayerSnapshot {
+    PlayerSnapshot { uuid: id, name: format!("P{}", id.as_u128()), level: "overworld".into(), position: [0.0, 64.0, 0.0], eye_position: [0.0, 65.6, 0.0], spectator: false, camera: None }
+}
+
+/// The client's default audio settings.
+fn mic() -> MicSettings {
+    MicSettings { muted: false, disabled: false, activation: Activation::Voice, threshold_db: -50.0, voice_deactivation_delay: 25, ptt_deactivation_delay: 5, gain_db: 0.0, output_buffer: 5, packet_threshold: 3, denoise: false, vad: false, agc: false }
+}
+
+fn server(name: &str) -> Arc<Voice> {
+    let dir = std::env::temp_dir().join(format!("vc-bugs-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("s.properties"), "port=0\n").unwrap();
+    let v = Voice::start(ServerConfig::load(&dir.join("s.properties")), Translations::load(&dir.join("t.properties")), 25565, "", true).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+    v
+}
+
+fn ask(v: &Voice, g: &mut FakeGame, p: Uuid, packet: ToServer) {
+    v.on_payload(g, p, packet.channel(), &packet.encode());
+}
+
+fn secret_for(g: &FakeGame, p: Uuid) -> InitData {
+    InitData::decode(&g.sent.iter().rev().find(|(to, ch, _)| *to == p && ch == channel::SECRET).expect("secret sent").2).unwrap()
+}
+
+/// A bare voice server for one session, so the test decides exactly what arrives and when.
+struct Peer { socket: UdpSocket, to: SocketAddr, key: Secret }
+
+impl Peer {
+    fn new(keep_alive: i32) -> (Session, Self) {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let init = InitData { secret: [7; 16], connection_id: Uuid::from_u128(1), server_port: 0, player_uuid: Uuid::from_u128(2), codec: Codec::Voip, mtu_size: 1275, voice_chat_distance: 48.0, keep_alive, groups_enabled: true, voice_host: String::new(), allow_recording: true, legacy: false, cbc: false };
+        let s = Session::connect(init, socket.local_addr().unwrap(), mic()).unwrap();
+        let (_, to) = socket.recv_from(&mut [0; 4096]).unwrap();
+        let p = Self { socket, to, key: Secret::new([7; 16]) };
+        p.send(&VoicePacket::AuthenticateAck { nonce: [0; 16] });
+        p.send(&VoicePacket::ConnectionCheckAck);
+        let t = Instant::now();
+        while !s.is_connected() {
+            assert!(t.elapsed() < Duration::from_secs(5));
+            p.send(&VoicePacket::ConnectionCheckAck);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        (s, p)
+    }
+    fn send(&self, p: &VoicePacket) {
+        let mut w = Writer::default();
+        w.u8(MAGIC_BYTE).byte_array(&self.key.encrypt(&p.encode()));
+        let _ = self.socket.send_to(&w.0, self.to);
+    }
+    fn sound(&self, ch: u128, seq: i64, data: &[u8]) {
+        let id = Uuid::from_u128(ch);
+        self.send(&VoicePacket::GroupSound { channel_id: id, sender: id, data: data.to_vec(), sequence_number: seq, category: None });
+    }
+    /// Real Opus frames: the session's own microphone path encodes a noisy tone.
+    fn opus(&self, s: &Session) -> Vec<Vec<u8>> {
+        let (mut out, mut seed, tx) = (Vec::new(), 1u32, s.mic_sender());
+        while out.len() < 25 {
+            let frame = (0..FRAME).map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                0.3 * (i as f32 * 0.03).sin() + (seed >> 16) as f32 / 65536.0 * 0.1
+            }).collect();
+            tx.send(frame).unwrap();
+            let mut buf = [0; 4096];
+            while let Ok((n, _)) = self.socket.recv_from(&mut buf) {
+                let r = &mut Reader::new(&buf[..n]);
+                let (_, _, body) = (r.u8().unwrap(), r.uuid().unwrap(), r.byte_array(2048).unwrap());
+                if let Ok(VoicePacket::Mic { data, .. }) = VoicePacket::decode(&self.key.decrypt(&body).unwrap()) {
+                    out.push(data);
+                    break;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Many clients at once, each at a real game's pace: 20 ticks/s, a 10 ms speaker callback and
+/// TALKERS people (10 by default) talking at 50 packets/s each, spread out in time.
+#[test]
+#[ignore = "slow: a minute; run after touching locks in client/src/voice.rs"]
+fn game_tick_never_freezes() {
+    const CLIENTS: usize = 40;
+    const SECS: u64 = 45;
+    let talkers: u32 = std::env::var("TALKERS").map_or(10, |v| v.parse().unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let beats: Vec<Arc<AtomicU64>> = (0..CLIENTS).map(|_| Arc::default()).collect();
+    let (t0, mut mixers) = (Instant::now(), Vec::new());
+    for beat in &beats {
+        let (s, peer) = Peer::new(1000);
+        let data = peer.opus(&s);
+        let s = Arc::new(s);
+        let end = stop.clone();
+        std::thread::spawn(move || {
+            let (start, mut n) = (Instant::now(), 0u32);
+            while !end.load(SeqCst) {
+                let seq = n / talkers;
+                peer.sound(10 + (n % talkers) as u128, seq as i64, &data[seq as usize % data.len()]);
+                n += 1;
+                std::thread::sleep((start + Duration::from_millis(20) * n / talkers).saturating_duration_since(Instant::now()));
+            }
+        });
+        mixers.push(s.mixer.clone());
+        let (m, end) = (s.mixer.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut out = vec![0.0; 960];
+            while !end.load(SeqCst) {
+                m.lock().unwrap().fill(&mut out, 2, 48_000);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let (beat, end) = (beat.clone(), stop.clone());
+        // Not at the same moment as the first voices: that alone would collide.
+        std::thread::sleep(Duration::from_millis(437));
+        std::thread::spawn(move || while !end.load(SeqCst) {
+            s.update_positions([0.0; 3], 0.0, 1.0, true, |_| None, |_, _| 1.0);
+            beat.store(t0.elapsed().as_millis() as u64, SeqCst);
+            std::thread::sleep(Duration::from_millis(50));
+        });
+    }
+    let begin = Instant::now();
+    std::thread::sleep(Duration::from_secs(SECS));
+    let now = t0.elapsed().as_millis() as u64;
+    let mut frozen: Vec<u64> = beats.iter().map(|b| b.load(SeqCst)).filter(|b| now - b > 3000).map(|b| b / 1000).collect();
+    frozen.sort();
+    // A lock cycle, not a slow computer: the frozen clients' mixers stay locked for good.
+    let held = mixers.iter().filter(|m| (0..200).all(|_| { std::thread::sleep(Duration::from_millis(1)); m.try_lock().is_err() })).count();
+    stop.store(true, SeqCst);
+    println!("{CLIENTS} clients, {talkers} talkers, {:?}: {} frozen ({held} mixers locked for good), last tick at second {frozen:?}", begin.elapsed(), frozen.len());
+    assert!(frozen.is_empty(), "{} of {CLIENTS} clients froze", frozen.len());
+}
+
+/// Plays a sentence of 50 frames whose packets pause for `gap` before the last three, then
+/// returns how much of it is still unplayed a second after it ended.
+fn left_over(gap: Duration) -> bool {
+    let (s, peer) = Peer::new(1000);
+    let data = peer.opus(&s);
+    let (m, stop) = (s.mixer.clone(), Arc::new(AtomicBool::new(false)));
+    let end = stop.clone();
+    let speaker = std::thread::spawn(move || {
+        let (start, mut n, mut out) = (Instant::now(), 0u32, vec![0.0; 960]);
+        while !end.load(SeqCst) {
+            m.lock().unwrap().fill(&mut out, 2, 48_000);
+            n += 1;
+            std::thread::sleep((start + Duration::from_millis(10) * n).saturating_duration_since(Instant::now()));
+        }
+    });
+    let start = Instant::now();
+    for i in 0..50u32 {
+        let late = if i >= 47 { gap } else { Duration::ZERO };
+        std::thread::sleep((start + Duration::from_millis(20) * i + late).saturating_duration_since(Instant::now()));
+        peer.sound(9, i as i64, &data[i as usize % data.len()]);
+    }
+    peer.sound(9, 50, &[]);
+    std::thread::sleep(Duration::from_secs(1));
+    let stuck = s.is_speaking(Uuid::from_u128(9));
+    stop.store(true, SeqCst);
+    speaker.join().unwrap();
+    stuck
+}
+
+#[test]
+fn a_sentence_plays_to_its_end() {
+    let run: Vec<_> = [0, 50, 150, 200, 300].map(|ms| (ms, std::thread::spawn(move || left_over(Duration::from_millis(ms))))).into();
+    let stuck: Vec<_> = run.into_iter().map(|(ms, t)| (ms, t.join().unwrap())).collect();
+    println!("network pause (ms) near the end, still 'talking' a second later: {stuck:?}");
+    assert!(stuck.iter().all(|(_, s)| !s), "{stuck:?}");
+}
+
+/// The client's network drops for a while. Real client session and real server, with a relay between.
+#[test]
+fn the_group_is_known_again_after_a_timeout() {
+    let v = server("group");
+    let me = Uuid::from_u128(1);
+    let mut g = FakeGame { players: vec![me], ..Default::default() };
+    v.on_player_logged_in(&mut g, me);
+    v.tick(&mut g, vec![snap(me)], 1);
+    ask(&v, &mut g, me, ToServer::RequestSecret { compatibility_version: 21 });
+    let init = secret_for(&g, me);
+    let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let (at, port, cut) = (relay.local_addr().unwrap(), v.port(), Arc::new(AtomicBool::new(false)));
+    let off = cut.clone();
+    std::thread::spawn(move || {
+        let (srv, mut client, mut buf): (SocketAddr, _, _) = (([127, 0, 0, 1], port).into(), None, [0; 4096]);
+        while let Ok((n, from)) = relay.recv_from(&mut buf) {
+            if off.load(SeqCst) { continue; }
+            if from != srv { client = Some(from); }
+            let to = if from == srv { client } else { Some(srv) };
+            if let Some(to) = to { let _ = relay.send_to(&buf[..n], to); }
+        }
+    });
+    let s = Session::connect(init, at, mic()).unwrap();
+    let t = Instant::now();
+    while !s.is_connected() { assert!(t.elapsed() < Duration::from_secs(5)); std::thread::sleep(Duration::from_millis(10)); }
+    ask(&v, &mut g, me, ToServer::CreateGroup { name: "Team".into(), password: None, kind: GroupType::Normal });
+    assert!(g.sent.iter().any(|(_, ch, _)| ch == channel::JOINED_GROUP), "creating a group answers normally");
+    g.sent.clear();
+    cut.store(true, SeqCst);
+    let (t, mut client_at, mut server_at, mut tick) = (Instant::now(), None, None, 2);
+    while t.elapsed() < Duration::from_secs(14) && server_at.is_none() {
+        v.tick(&mut g, vec![snap(me)], tick);
+        tick += 1;
+        if client_at.is_none() && s.timed_out() {
+            // What the client does then: forget everything (`Client::reset`) and ask again.
+            client_at = Some(t.elapsed());
+            g.sent.clear();
+            ask(&v, &mut g, me, ToServer::RequestSecret { compatibility_version: 21 });
+        }
+        if g.sent.iter().any(|(_, ch, _)| ch == channel::SECRET) { server_at = Some(t.elapsed()); }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    println!("client gave up after {client_at:?}, server sent a new secret after {server_at:?}");
+    let read: Vec<_> = g.sent.iter().filter_map(|(_, ch, b)| FromServer::decode(ch, b, 21).ok().flatten()).collect();
+    let still_in = read.iter().any(|m| matches!(m, FromServer::PlayerStates(all) if all.iter().any(|s| s.uuid == me && s.group.is_some())));
+    println!("server still has us in the group: {still_in}");
+    v.close();
+    // `Client::set_own` reads our group from that state.
+    assert!(client_at.is_some() && server_at.is_some() && still_in, "the client can't learn its group again");
+}
+
+#[test]
+fn a_late_second_request_does_not_break_voice() {
+    // The server stalls over 5 s while joining, so the client's 21 and its retry as 20 are both waiting.
+    let answers = [&[21][..], &[21, 20]].map(|versions| {
+        let v = server(&format!("late{}", versions.len()));
+        let me = Uuid::from_u128(1);
+        let mut g = FakeGame { players: vec![me], ..Default::default() };
+        v.on_player_logged_in(&mut g, me);
+        for &compatibility_version in versions {
+            ask(&v, &mut g, me, ToServer::RequestSecret { compatibility_version });
+        }
+        let _ = secret_for(&g, me);
+        g.sent.clear();
+        ask(&v, &mut g, me, ToServer::UpdateState { muted: true, disabled: false });
+        ask(&v, &mut g, me, ToServer::CreateGroup { name: "Team".into(), password: None, kind: GroupType::Normal });
+        v.close();
+        println!("asked as {versions:?}: {} answers to muting and creating a group, chat {:?}", g.sent.len(), g.feedback);
+        g.sent.len()
+    });
+    assert!(answers[0] > 0 && answers[1] > 0, "{answers:?}");
+}
+
+#[test]
+fn a_settings_file_that_is_not_utf8_survives() {
+    let dir = std::env::temp_dir().join(format!("vc-bugs-cfg-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // "Müsli" as Windows-1252, as an old editor or program saves it.
+    let text = b"port=30000\nvoice_host=voice.example.com\n# M\xFCsli\n";
+    std::fs::write(dir.join("a.properties"), text).unwrap();
+    let c = ServerConfig::load(&dir.join("a.properties"));
+    std::fs::write(dir.join("b.properties"), text).unwrap();
+    mod_voicechat_client::props::set(&dir.join("b.properties"), "muted", "true");
+    let after = String::from_utf8_lossy(&std::fs::read(dir.join("b.properties")).unwrap()).into_owned();
+    println!("port 30000 became {}, voice_host {:?}; after saving one value the file is {after:?}", c.port, c.voice_host);
+    let _ = std::fs::remove_dir_all(dir);
+    assert!(c.port == 30000 && after.contains("port=30000"));
+}
+
+#[test]
+fn a_wrong_password_is_not_a_success() {
+    let v = server("pw");
+    let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let mut g = FakeGame { players: vec![a, b], ..Default::default() };
+    for p in [a, b] {
+        v.on_player_logged_in(&mut g, p);
+        ask(&v, &mut g, p, ToServer::RequestSecret { compatibility_version: 21 });
+    }
+    ask(&v, &mut g, a, ToServer::CreateGroup { name: "Team".into(), password: Some("right".into()), kind: GroupType::Normal });
+    g.feedback.clear();
+    v.cmd_join(&mut g, Some(b), "Team", Some("wrong"));
+    v.close();
+    println!("feedback: {:?}", g.feedback);
+    assert!(!g.feedback.iter().any(|k| k.ends_with("join_successful")));
+}
