@@ -512,9 +512,12 @@ impl Voice {
                     return;
                 }
             }
-            if self.config.spectator_interaction {
-                packet = Some(VoicePacket::LocationSound { channel_id: sender, sender, location: eye_position, data: data.clone(), sequence_number, distance, category: None });
+            // SVC sends it anyway and its client drops a voice whose player it can't see; ours
+            // plays those, and any client could.
+            if !self.config.spectator_interaction {
+                return;
             }
+            packet = Some(VoicePacket::LocationSound { channel_id: sender, sender, location: eye_position, data: data.clone(), sequence_number, distance, category: None });
         }
         let packet = packet.unwrap_or(VoicePacket::PlayerSound { channel_id: sender, sender, data, sequence_number, whispering, distance, category: None });
         let range = self.config.broadcast_range(distance);
@@ -683,7 +686,6 @@ impl Voice {
             core.connections.remove(&player);
             core.remove_secret(&player);
             core.udp_limit.remove(&player);
-            core.states.remove(&player);
             core.login_checks.retain(|(_, p)| *p != player);
             // Per-player cooldown keys end with the player's id.
             let id = player.to_string();
@@ -691,6 +693,8 @@ impl Voice {
             core.players.remove(&player).map(|p| p.name)
         };
         self.send_to_all(game, &ToClient::RemovePlayerState(player));
+        // After that packet: protocol 18's needs the name, and the game has already forgotten the player.
+        self.core().states.remove(&player);
         self.cleanup_groups(game);
         log::info!("Disconnecting client {}", name.or_else(|| game.player_name(player)).unwrap_or_else(|| player.to_string()));
     }
@@ -807,6 +811,10 @@ impl Voice {
         let name = game.player_name(player).unwrap_or_default();
         let (connection_id, secret_bytes) = {
             let mut core = self.core();
+            // A reconnect queued for a player who has left since: a secret made now would block their next join.
+            if !core.is_compatible(&player) {
+                return;
+            }
             if core.secret_of.contains_key(&player) {
                 if core.cooldown(&format!("already_requested_secret_{player}")) {
                     log::warn!("Player {name} already requested secret - ignoring");
@@ -866,7 +874,7 @@ impl Voice {
         };
         if version == COMPATIBILITY_VERSION {
             game.send_payload(player, packet.channel(), packet.encode());
-        } else if let Some((channel, body)) = legacy::translate_outgoing(version, packet, |id| game.player_name(id)) {
+        } else if let Some((channel, body)) = legacy::translate_outgoing(version, packet, |id| self.core().states.get(&id).map(|s| s.name.clone())) {
             game.send_payload(player, channel, body);
         }
     }
@@ -881,7 +889,7 @@ impl Voice {
         for (p, version) in compatible {
             if version == COMPATIBILITY_VERSION {
                 game.send_payload(p, packet.channel(), body.clone());
-            } else if let Some((channel, legacy_body)) = legacy::translate_outgoing(version, packet, |id| game.player_name(id)) {
+            } else if let Some((channel, legacy_body)) = legacy::translate_outgoing(version, packet, |id| self.core().states.get(&id).map(|s| s.name.clone())) {
                 game.send_payload(p, channel, legacy_body);
             }
         }

@@ -23,7 +23,7 @@ struct FakeGame {
 
 impl Game for FakeGame {
     fn online_players(&self) -> Vec<Uuid> { self.players.clone() }
-    fn player_name(&self, p: Uuid) -> Option<String> { Some(format!("P{}", p.as_u128())) }
+    fn player_name(&self, p: Uuid) -> Option<String> { self.players.contains(&p).then(|| format!("P{}", p.as_u128())) }
     fn display_name(&self, p: Uuid) -> Text { Text::literal(&format!("P{}", p.as_u128())) }
     fn has_permission(&mut self, _: Uuid, _: Permission) -> bool { true }
     fn send_payload(&mut self, p: Uuid, ch: &str, body: Vec<u8>) { self.sent.push((p, ch.to_owned(), body)); }
@@ -43,9 +43,13 @@ fn mic() -> MicSettings {
 }
 
 fn server(name: &str) -> Arc<Voice> {
+    server_with(name, "")
+}
+
+fn server_with(name: &str, settings: &str) -> Arc<Voice> {
     let dir = std::env::temp_dir().join(format!("vc-bugs-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("s.properties"), "port=0\n").unwrap();
+    std::fs::write(dir.join("s.properties"), format!("port=0\n{settings}")).unwrap();
     let v = Voice::start(ServerConfig::load(&dir.join("s.properties")), Translations::load(&dir.join("t.properties")), 25565, "", true).unwrap();
     let _ = std::fs::remove_dir_all(dir);
     v
@@ -478,4 +482,100 @@ fn player_lists_read_right_in_either_layout() {
 fn rand_id() -> Uuid {
     use std::hash::{BuildHasher, RandomState};
     Uuid::from_u64_pair(RandomState::new().hash_one(0), RandomState::new().hash_one(1))
+}
+
+#[test]
+fn a_spectator_is_heard_only_when_allowed() {
+    for allowed in [false, true] {
+        let v = server_with(&format!("spec{allowed}"), &format!("spectator_interaction={allowed}\n"));
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut g = FakeGame { players: vec![a, b], ..Default::default() };
+        for p in [a, b] {
+            v.on_player_logged_in(&mut g, p);
+        }
+        let snaps = |spectator| vec![PlayerSnapshot { spectator, ..snap(a) }, snap(b)];
+        v.tick(&mut g, snaps(false), 1);
+        let [sa, sb] = [a, b].map(|p| {
+            ask(&v, &mut g, p, ToServer::RequestSecret { compatibility_version: 21 });
+            Session::connect(secret_for(&g, p), ([127, 0, 0, 1], v.port()).into(), mic()).unwrap()
+        });
+        let t = Instant::now();
+        while !(sa.is_connected() && sb.is_connected()) {
+            assert!(t.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut heard = |spectator| {
+            v.tick(&mut g, snaps(spectator), 2);
+            // Longer than the talking icon's 250 ms, so the last round doesn't count.
+            std::thread::sleep(Duration::from_millis(600));
+            sb.mixer.lock().unwrap().remove(a);
+            for _ in 0..10 {
+                sa.mic_sender().send((0..FRAME).map(|i| 0.3 * (i as f32 * 0.05).sin()).collect()).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            sb.is_speaking(a)
+        };
+        assert_eq!((heard(false), heard(true), heard(false)), (true, allowed, true), "spectator_interaction={allowed}");
+        v.close();
+    }
+}
+
+#[test]
+fn leaving_as_the_voice_times_out_does_not_block_the_next_join() {
+    let v = server("relog");
+    let me = Uuid::from_u128(1);
+    let mut g = FakeGame { players: vec![me], ..Default::default() };
+    v.on_player_logged_in(&mut g, me);
+    v.tick(&mut g, vec![snap(me)], 1);
+    ask(&v, &mut g, me, ToServer::RequestSecret { compatibility_version: 21 });
+    let s = Session::connect(secret_for(&g, me), ([127, 0, 0, 1], v.port()).into(), mic()).unwrap();
+    let t = Instant::now();
+    while !s.is_connected() {
+        assert!(t.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    v.tick(&mut g, vec![snap(me)], 2);
+    drop(s);
+    // The server gives up on the voice, and the player leaves before the next tick.
+    std::thread::sleep(Duration::from_millis(12_500));
+    g.players.clear();
+    v.on_player_logged_out(&mut g, me);
+    v.tick(&mut g, vec![], 3);
+    g.players.push(me);
+    v.on_player_logged_in(&mut g, me);
+    g.sent.clear();
+    ask(&v, &mut g, me, ToServer::RequestSecret { compatibility_version: 21 });
+    let _ = secret_for(&g, me);
+    v.close();
+}
+
+#[test]
+fn old_clients_see_a_player_leave() {
+    for (version, ch) in [(18, channel::PLAYER_STATE_V18), (20, channel::REMOVE_PLAYER_STATE)] {
+        let v = server_with(&format!("leave{version}"), "backwards_compatibility=true\n");
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut g = FakeGame { players: vec![a, b], ..Default::default() };
+        for p in [a, b] {
+            v.on_player_logged_in(&mut g, p);
+        }
+        ask(&v, &mut g, a, ToServer::RequestSecret { compatibility_version: version });
+        g.sent.clear();
+        g.players = vec![a];
+        v.on_player_logged_out(&mut g, b);
+        let (_, got, body) = g.sent.iter().find(|(to, ..)| *to == a).expect("told");
+        assert_eq!(got, ch);
+        match FromServer::decode(got, body, version) {
+            Ok(Some(FromServer::PlayerState(s))) => assert_eq!((s.uuid, s.name.as_str(), s.disconnected), (b, "P2", true)),
+            Ok(Some(FromServer::RemovePlayerState(id))) => assert_eq!(id, b),
+            other => panic!("{other:?}"),
+        }
+        // And they're gone for whoever joins next.
+        g.sent.clear();
+        g.players.push(Uuid::from_u128(3));
+        v.on_player_logged_in(&mut g, Uuid::from_u128(3));
+        ask(&v, &mut g, Uuid::from_u128(3), ToServer::RequestSecret { compatibility_version: 21 });
+        let all = g.sent.iter().find(|(_, c, _)| c == channel::PLAYER_STATES).unwrap();
+        assert!(matches!(FromServer::decode(channel::PLAYER_STATES, &all.2, 21), Ok(Some(FromServer::PlayerStates(l))) if l.len() == 2 && l.iter().all(|s| s.uuid != b)));
+        v.close();
+    }
 }

@@ -75,6 +75,17 @@ pub fn set(path: &Path, key: &str, value: &str) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn reads_java_unicode_escapes() {
+        let v = |t: &str| super::parse_properties(&format!("k={t}"))["k"].clone();
+        assert_eq!(v(r"acci\u00f3n \u4F60\u597d"), "acción 你好");
+        assert_eq!(v(r"\uD83D\uDE00!"), "😀!");
+        // Not escapes: a hand-written path, a cut-off code, and an escaped backslash.
+        assert_eq!((v(r"C:\users"), v(r"\u00"), v(r"\\u00f3"), v(r"\uéa")), ("C:users".into(), "u00".into(), r"\u00f3".into(), "uéa".into()));
+        // Half an emoji can't be shown, but what follows it stays.
+        assert_eq!((v(r"\uD83Dx"), v(r"\uD83D\u0041"), v(r"\uD83D\n")), ("\u{FFFD}x".into(), "\u{FFFD}A".into(), "\u{FFFD}\n".into()));
+    }
+
+    #[test]
     fn set_replaces_one_value_and_keeps_comments() {
         let p = std::env::temp_dir().join(format!("props-set-{}.properties", std::process::id()));
         std::fs::write(&p, "# note\nmuted=true\n# muted=x\nother=1\n").unwrap();
@@ -102,6 +113,13 @@ fn escape(v: &str) -> String {
     v.replace('\\', "\\\\").replace('\n', "\\n")
 }
 
+/// The four hex digits after `\u`; takes nothing when they aren't.
+fn utf16_unit(it: &mut std::str::Chars) -> Option<u16> {
+    let hex = it.as_str().get(..4).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    *it = it.as_str()[4..].chars();
+    u16::from_str_radix(hex, 16).ok()
+}
+
 fn unescape(v: &str) -> String {
     let mut out = String::new();
     let mut it = v.chars();
@@ -113,6 +131,21 @@ fn unescape(v: &str) -> String {
         match it.next() {
             Some('n') => out.push('\n'),
             Some('t') => out.push('\t'),
+            // Java writes other alphabets as UTF-16 units in hex, two of them for an emoji.
+            Some('u') => match utf16_unit(&mut it) {
+                Some(first) => {
+                    let mut units = vec![first];
+                    let mut ahead = it.clone();
+                    if (0xD800..0xDC00).contains(&first) && ahead.next() == Some('\\') && ahead.next() == Some('u') {
+                        if let Some(second) = utf16_unit(&mut ahead) {
+                            units.push(second);
+                            it = ahead;
+                        }
+                    }
+                    out += &String::from_utf16_lossy(&units);
+                }
+                None => out.push('u'),
+            },
             Some(o) => out.push(o),
             None => {}
         }
