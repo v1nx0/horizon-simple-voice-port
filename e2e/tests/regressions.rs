@@ -309,3 +309,81 @@ fn a_wrong_password_is_not_a_success() {
     println!("feedback: {:?}", g.feedback);
     assert!(!g.feedback.iter().any(|k| k.ends_with("join_successful")));
 }
+
+#[test]
+fn group_passwords_cant_be_guessed_fast() {
+    let v = server("guess");
+    let (a, b, c) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+    let mut g = FakeGame { players: vec![a, b, c], ..Default::default() };
+    for p in [a, b, c] {
+        v.on_player_logged_in(&mut g, p);
+        ask(&v, &mut g, p, ToServer::RequestSecret { compatibility_version: 21 });
+    }
+    ask(&v, &mut g, a, ToServer::CreateGroup { name: "Team".into(), password: Some("right".into()), kind: GroupType::Normal });
+    let id = g.sent.iter().find_map(|(_, ch, b)| if ch == channel::JOINED_GROUP { Reader::new(&b[1..]).uuid().ok() } else { None }).unwrap();
+    let joined = |g: &FakeGame, p: Uuid| g.sent.iter().any(|(to, ch, b)| *to == p && ch == channel::JOINED_GROUP && b[0] == 1);
+    // The menu's packets and the command count together.
+    for n in 0..5 {
+        if n % 2 == 0 {
+            v.cmd_join(&mut g, Some(b), "Team", Some("wrong"));
+        } else {
+            ask(&v, &mut g, b, ToServer::JoinGroup { group: id, password: Some("wrong".into()) });
+        }
+    }
+    v.cmd_join(&mut g, Some(b), "Team", Some("right"));
+    // Leaving the server and coming back doesn't start over.
+    v.on_player_logged_out(&mut g, b);
+    v.on_player_logged_in(&mut g, b);
+    ask(&v, &mut g, b, ToServer::RequestSecret { compatibility_version: 21 });
+    v.cmd_join(&mut g, Some(b), "Team", Some("right"));
+    assert!(!joined(&g, b), "guesses past the limit don't get in");
+    // Someone else, with a few typos, isn't held up.
+    for pw in ["rihgt", "rigth", "roght", "rught", "right"] {
+        v.cmd_join(&mut g, Some(c), "Team", Some(pw));
+    }
+    assert!(joined(&g, c));
+    // Nor is the first one, once the window is over.
+    std::thread::sleep(Duration::from_millis(30_100));
+    v.cmd_join(&mut g, Some(b), "Team", Some("right"));
+    assert!(joined(&g, b));
+    v.close();
+}
+
+#[test]
+fn group_names_complete_with_or_without_the_quote() {
+    let v = server("tab");
+    let mut g = FakeGame::default();
+    for (n, name) in ["Team!", "Team", "My Team"].into_iter().enumerate() {
+        let p = Uuid::from_u128(n as u128 + 1);
+        g.players.push(p);
+        v.on_player_logged_in(&mut g, p);
+        ask(&v, &mut g, p, ToServer::RequestSecret { compatibility_version: 21 });
+        ask(&v, &mut g, p, ToServer::CreateGroup { name: name.into(), password: None, kind: GroupType::Normal });
+    }
+    assert_eq!(v.group_suggestions("Te"), ["Team", "\"Team!\""]);
+    assert_eq!(v.group_suggestions("\"Te"), ["\"Team!\""]);
+    assert_eq!(v.group_suggestions("My"), ["\"My Team\""]);
+    assert_eq!(v.group_suggestions("").len(), 3);
+    v.close();
+}
+
+/// A 2.6.x server's player states before its secret, while we still expect today's layout.
+#[test]
+fn an_old_player_state_is_never_read_as_a_new_one() {
+    for last in 0..=255u8 {
+        for name in ["Abc", "Steve_12345", "SixteenCharsName"] {
+            for flags in 0..8u8 {
+                let mut id = [0x5A; 16];
+                (id[0], id[15]) = (last.wrapping_mul(31), last);
+                let (id, group) = (Uuid::from_bytes(id), (flags & 4 != 0).then(|| Uuid::from_u128(7)));
+                let mut w = Writer::default();
+                w.bool(flags & 1 != 0).bool(flags & 2 != 0).uuid(&id).utf(name, 256).bool(group.is_some());
+                if let Some(g) = &group {
+                    w.uuid(g);
+                }
+                assert!(FromServer::decode(channel::PLAYER_STATE, &w.0, 21).is_err(), "{id} {name} {flags}");
+                assert!(matches!(FromServer::decode(channel::PLAYER_STATE, &w.0, 20), Ok(Some(FromServer::PlayerState(s))) if s.uuid == id && s.name == name && s.group == group));
+            }
+        }
+    }
+}

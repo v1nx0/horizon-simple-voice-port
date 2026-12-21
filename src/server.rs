@@ -22,6 +22,9 @@ use uuid::Uuid;
 const MAX_UDP_PACKETS_PER_SECOND: i32 = 100;
 const PING_V1: Uuid = Uuid::from_u128(0x58bc9ae9_c7a8_45e4_a11c_efbb67199425);
 const PING_PAYLOAD_SIZE: usize = 24;
+/// After this many wrong group passwords, a player's next ones count as wrong until the window ends.
+const MAX_WRONG_PASSWORDS: u32 = 5;
+const WRONG_PASSWORD_WINDOW: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Permission {
@@ -166,6 +169,8 @@ struct Core {
     login_checks: Vec<(Instant, Uuid)>,
     tasks: Vec<Task>,
     cooldowns: HashMap<String, Instant>,
+    /// Wrong group passwords per player and when the first was. Kept over a relog.
+    wrong_passwords: HashMap<Uuid, (u32, Instant)>,
     /// SVC's `backwards_compatibility`.
     legacy: bool,
 }
@@ -937,13 +942,24 @@ impl Voice {
     /// False when the password was wrong.
     fn join_group(&self, game: &mut dyn Game, group_id: Uuid, player: Uuid, password: Option<&str>) -> bool {
         let (switching, wrong_password) = {
-            let core = self.core();
+            let mut core = self.core();
             let Some(group) = core.groups.get(&group_id) else { return true };
             let state = core.states.get(&player);
             if state.is_some_and(|s| s.group == Some(group_id)) {
                 return true;
             }
-            (state.is_some_and(|s| s.group.is_some()), group.password.as_deref().is_some_and(|p| Some(p) != password))
+            let switching = state.is_some_and(|s| s.group.is_some());
+            let has_password = group.password.is_some();
+            let mut wrong = has_password && group.password.as_deref() != password;
+            if has_password && password.is_some() {
+                core.wrong_passwords.retain(|_, (_, first)| first.elapsed() < WRONG_PASSWORD_WINDOW);
+                if core.wrong_passwords.get(&player).is_some_and(|(n, _)| *n >= MAX_WRONG_PASSWORDS) {
+                    wrong = true;
+                } else if wrong {
+                    core.wrong_passwords.entry(player).or_insert((0, Instant::now())).0 += 1;
+                }
+            }
+            (switching, wrong)
         };
         if wrong_password {
             self.send_to_client(game, player, &ToClient::JoinedGroup { group: None, wrong_password: true });
@@ -978,11 +994,12 @@ impl Voice {
         }
     }
 
-    pub fn group_names(&self) -> Vec<String> {
+    /// Group names for tab completion, quoted where the command needs it; `typed` may leave the quote out.
+    pub fn group_suggestions(&self, typed: &str) -> Vec<String> {
         let mut names: Vec<String> = self.core().groups.values().map(|g| g.name.clone()).collect();
         names.sort();
         names.dedup();
-        names.iter().map(|s| escape_if_required(s)).collect()
+        names.iter().map(|s| (s, escape_if_required(s))).filter(|(s, quoted)| s.starts_with(typed) || quoted.starts_with(typed)).map(|(_, quoted)| quoted).collect()
     }
 
     // ------------------------------------------------------------ /voicechat

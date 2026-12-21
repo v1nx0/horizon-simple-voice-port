@@ -257,6 +257,10 @@ impl PlayerState {
         let bit = |o: u8| f & (1 << o) != 0;
         let uuid = r.uuid()?;
         let name = r.utf(256)?;
+        // SVC 2.6.x's layout read as this one: its name length lands in the name.
+        if name.is_empty() || name.contains(char::is_control) {
+            return Err(DecodeError);
+        }
         let group = if bit(5) { Some(r.uuid()?) } else { None };
         Ok(Self { uuid, name, muted: bit(0), force_muted: bit(1), disabled: bit(2), force_disabled: bit(3), disconnected: bit(4), group })
     }

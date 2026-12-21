@@ -391,10 +391,8 @@ impl Hooks for VoicechatMod {
         }
         let Some(voice) = voice() else { return };
         let typed = event.command.get(start..end).unwrap_or_default().to_owned();
-        for name in voice.group_names() {
-            if name.starts_with(&typed) {
-                event.suggestions.push(Suggestion::new((start, end), name));
-            }
+        for name in voice.group_suggestions(&typed) {
+            event.suggestions.push(Suggestion::new((start, end), name));
         }
     }
 }
