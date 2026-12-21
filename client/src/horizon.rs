@@ -685,9 +685,7 @@ impl Hooks for VoicechatClientMod {
             (false, 0) => COMPATIBILITY_VERSION,
             (false, asked) => asked,
         });
-        let decoded = FromServer::decode(&p.channel, &p.data, version)
-            .or_else(|_| FromServer::decode(&p.channel, &p.data, if version == COMPATIBILITY_VERSION { 20 } else { COMPATIBILITY_VERSION }));
-        let msg = match decoded {
+        let msg = match FromServer::decode_either(&p.channel, &p.data, version) {
             Ok(Some(m)) => m,
             Ok(None) => return,
             Err(_) => {

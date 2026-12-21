@@ -381,9 +381,101 @@ fn an_old_player_state_is_never_read_as_a_new_one() {
                 if let Some(g) = &group {
                     w.uuid(g);
                 }
-                assert!(FromServer::decode(channel::PLAYER_STATE, &w.0, 21).is_err(), "{id} {name} {flags}");
-                assert!(matches!(FromServer::decode(channel::PLAYER_STATE, &w.0, 20), Ok(Some(FromServer::PlayerState(s))) if s.uuid == id && s.name == name && s.group == group));
+                assert!(matches!(FromServer::decode_either(channel::PLAYER_STATE, &w.0, 21), Ok(Some(FromServer::PlayerState(s))) if s.uuid == id && s.name == name && s.group == group), "{id} {name} {flags}");
             }
         }
     }
+}
+
+/// A server can list a player without a name (a fake player, or one still logging in).
+#[test]
+fn a_nameless_player_does_not_hide_the_others() {
+    let all: Vec<_> = ["Alex", "", "Steve"].iter().enumerate().map(|(i, n)| PlayerState::default_disconnected(Uuid::from_u128(i as u128 + 1), n)).collect();
+    let (mut new, mut old) = (Writer::default(), Writer::default());
+    for w in [&mut new, &mut old] {
+        w.0.extend(3i32.to_be_bytes());
+    }
+    for s in &all {
+        s.write(&mut new);
+        old.bool(s.disabled).bool(s.disconnected).uuid(&s.uuid).utf(&s.name, 256).bool(false);
+    }
+    // In either layout, whichever one we expect.
+    for (body, expect) in [(&new, 21), (&new, 20), (&old, 21), (&old, 20)] {
+        match FromServer::decode_either(channel::PLAYER_STATES, &body.0, expect) {
+            Ok(Some(FromServer::PlayerStates(got))) => assert_eq!(got, all, "expecting {expect}"),
+            other => panic!("the whole list is lost: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn password_limit_and_completion_edges() {
+    let v = server("edges");
+    let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let mut g = FakeGame { players: vec![a, b], ..Default::default() };
+    for p in [a, b] {
+        v.on_player_logged_in(&mut g, p);
+        ask(&v, &mut g, p, ToServer::RequestSecret { compatibility_version: 21 });
+    }
+    let join = |g: &mut FakeGame, name: &str, pw: Option<&str>| {
+        g.sent.clear();
+        v.cmd_join(g, Some(b), name, pw);
+        g.sent.iter().any(|(to, ch, x)| *to == b && ch == channel::JOINED_GROUP && x[0] == 1)
+    };
+    ask(&v, &mut g, a, ToServer::CreateGroup { name: "My \"T\" x".into(), password: Some("right".into()), kind: GroupType::Normal });
+    assert_eq!(v.group_suggestions("\"My \\\"T"), [r#""My \"T\" x""#]);
+    // Clicking a locked group without a password is no guess.
+    for _ in 0..20 {
+        assert!(!join(&mut g, "My \"T\" x", None));
+    }
+    assert!(join(&mut g, "My \"T\" x", Some("right")));
+    // Rejoining after right passwords never adds up to a block.
+    for _ in 0..10 {
+        v.cmd_leave(&mut g, Some(b));
+        assert!(join(&mut g, "My \"T\" x", Some("right")));
+    }
+    // A blocked player can still use groups without a password, even when sending one.
+    v.cmd_leave(&mut g, Some(b));
+    for _ in 0..6 {
+        assert!(!join(&mut g, "My \"T\" x", Some("no")));
+    }
+    v.cmd_leave(&mut g, Some(a));
+    ask(&v, &mut g, a, ToServer::CreateGroup { name: "Open".into(), password: None, kind: GroupType::Normal });
+    assert!(join(&mut g, "Open", Some("no")));
+    v.close();
+}
+
+/// Random lists as real servers send them, one player in ten without a name.
+#[test]
+fn player_lists_read_right_in_either_layout() {
+    let (mut wrong, mut lists) = ([0; 4], 0);
+    for _ in 0..20_000 {
+        let all: Vec<_> = (0..1 + rand_id().as_u128() % 12).map(|_| {
+            let id = rand_id();
+            let n = id.as_u128() >> 64;
+            let name: String = if n % 10 == 0 { String::new() } else { id.simple().to_string().chars().take(3 + (n % 14) as usize).collect() };
+            PlayerState { group: (n % 3 == 0).then(rand_id), ..PlayerState::default_disconnected(id, &name) }
+        }).collect();
+        let (mut new, mut old) = (Writer::default(), Writer::default());
+        new.0.extend((all.len() as i32).to_be_bytes());
+        old.0.extend((all.len() as i32).to_be_bytes());
+        for s in &all {
+            s.write(&mut new);
+            old.bool(s.disabled).bool(s.disconnected).uuid(&s.uuid).utf(&s.name, 256).bool(s.group.is_some());
+            if let Some(g) = &s.group { old.uuid(g); }
+        }
+        for (i, (body, expect)) in [(&new, 21), (&new, 20), (&old, 21), (&old, 20)].into_iter().enumerate() {
+            wrong[i] += !matches!(FromServer::decode_either(channel::PLAYER_STATES, &body.0, expect), Ok(Some(FromServer::PlayerStates(got))) if got == all) as u32;
+        }
+        lists += 1;
+    }
+    println!("{lists} lists, misread when: new as new {}, new as old {}, old as new {}, old as old {}", wrong[0], wrong[1], wrong[2], wrong[3]);
+    // The expected layout is always right. A guess can only miss on a nameless player, very rarely.
+    assert_eq!((wrong[0], wrong[3]), (0, 0));
+    assert!(wrong[1] + wrong[2] <= 20, "{wrong:?}");
+}
+
+fn rand_id() -> Uuid {
+    use std::hash::{BuildHasher, RandomState};
+    Uuid::from_u64_pair(RandomState::new().hash_one(0), RandomState::new().hash_one(1))
 }

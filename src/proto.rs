@@ -257,10 +257,6 @@ impl PlayerState {
         let bit = |o: u8| f & (1 << o) != 0;
         let uuid = r.uuid()?;
         let name = r.utf(256)?;
-        // SVC 2.6.x's layout read as this one: its name length lands in the name.
-        if name.is_empty() || name.contains(char::is_control) {
-            return Err(DecodeError);
-        }
         let group = if bit(5) { Some(r.uuid()?) } else { None };
         Ok(Self { uuid, name, muted: bit(0), force_muted: bit(1), disabled: bit(2), force_disabled: bit(3), disconnected: bit(4), group })
     }
@@ -463,6 +459,28 @@ pub enum FromServer {
 }
 
 impl FromServer {
+    /// `decode` in the expected version, or in the other layout (21's or 20's) when that fits
+    /// better: before the secret the server's version is a guess.
+    pub fn decode_either(channel_id: &str, body: &[u8], version: i32) -> R<Option<Self>> {
+        // A state in the wrong layout can decode, but its name comes out empty or with the name's
+        // length in it. A real player may have no name too, so the reading with fewer of those wins.
+        let odd = |m: &R<Option<Self>>| {
+            let states = match m {
+                Ok(Some(Self::PlayerState(s))) => std::slice::from_ref(s),
+                Ok(Some(Self::PlayerStates(all))) => all,
+                Ok(_) => &[],
+                Err(_) => return usize::MAX,
+            };
+            states.iter().filter(|s| s.name.is_empty() || s.name.contains(char::is_control)).count()
+        };
+        let first = Self::decode(channel_id, body, version);
+        if odd(&first) == 0 {
+            return first;
+        }
+        let other = Self::decode(channel_id, body, if version == COMPATIBILITY_VERSION { 20 } else { COMPATIBILITY_VERSION });
+        if odd(&other) < odd(&first) { other } else { first }
+    }
+
     /// None for a channel this enum doesn't cover. `version`: the server's protocol (17 to 21).
     pub fn decode(channel_id: &str, body: &[u8], version: i32) -> R<Option<Self>> {
         let r = &mut Reader::new(body);
