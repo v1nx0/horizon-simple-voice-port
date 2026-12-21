@@ -293,6 +293,8 @@ pub struct Ui {
     screen: [f32; 2],
     /// The slider being dragged, and where it is.
     drag: Option<(Slider, [f32; 4])>,
+    /// The scroll bar being dragged: how far down its thumb it was grabbed.
+    bar_grab: Option<f32>,
     /// The list rows' sliders as last drawn, for clicks.
     row_sliders: Vec<(Slider, [f32; 4])>,
     search_field: Option<WidgetId>,
@@ -338,6 +340,29 @@ fn test_button(r: [f32; 4]) -> [f32; 4] {
 /// Where SVC's PttOnboardingScreen puts its key button.
 fn ptt_button_y(top: f32, height: f32) -> f32 {
     top + height - 20.0 * 3.0 - 16.0 - 40.0
+}
+
+/// How far a list of `rows` scrolls.
+fn max_scroll(area: [f32; 4], rows: usize) -> f32 {
+    (rows as f32 * ROW + 4.0 - area[3]).max(0.0)
+}
+
+/// The vanilla list's scroll bar and its thumb, once the rows overflow.
+/// shortcut: x is vanilla's old `width / 2 + 124`; check against 26.3's list if it looks off.
+fn scroll_bar(area: [f32; 4], rows: usize, scroll: f32) -> Option<([f32; 4], [f32; 4])> {
+    let max = max_scroll(area, rows);
+    if max <= 0.0 {
+        return None;
+    }
+    let x = area[0] + area[2] / 2.0 + 124.0;
+    let thumb = (area[3] * area[3] / (max + area[3])).clamp(32.0, area[3] - 8.0).floor();
+    Some(([x, area[1], 6.0, area[3]], [x, (area[1] + scroll / max * (area[3] - thumb)).floor(), 6.0, thumb]))
+}
+
+/// The scroll that puts the thumb's top at `y`.
+fn scroll_at(area: [f32; 4], rows: usize, y: f32) -> f32 {
+    let Some((_, thumb)) = scroll_bar(area, rows, 0.0) else { return 0.0 };
+    ((y - area[1]) / (area[3] - thumb[3])).clamp(0.0, 1.0) * max_scroll(area, rows)
 }
 
 fn over(r: [f32; 4], at: [f32; 2]) -> bool {
@@ -484,6 +509,7 @@ impl Ui {
             page,
             screen: [0.0; 2],
             drag: None,
+            bar_grab: None,
             row_sliders: Vec::new(),
             search_field: None,
             listening: None,
@@ -504,6 +530,7 @@ impl Ui {
     pub fn open(&mut self, page: Page) {
         self.page = page;
         self.drag = None;
+        self.bar_grab = None;
         self.listening = None;
         self.scroll = 0.0;
         self.fields = Widgets::new();
@@ -1023,6 +1050,8 @@ impl Ui {
         let _ = self.fields.draw(draw, host, mouse);
         let mut tooltip: Vec<Text> = Vec::new();
         if self.is_list() {
+            // Rows can go while scrolled down (a group removed, a player leaving).
+            self.scroll = self.scroll.min(max_scroll(self.list_area(), self.rows(host, c).len()));
             let (t, sliders) = self.draw_rows(draw, host, c, mouse);
             tooltip = t;
             self.row_sliders = sliders;
@@ -1161,7 +1190,7 @@ impl Ui {
             draw.text(&empty, [((self.screen[0] - tw) / 2.0).floor(), y.floor()], GREY, true);
             return (Vec::new(), Vec::new());
         }
-        let content = rows.len() as f32 * ROW;
+        let bar = scroll_bar(area, rows.len(), self.scroll);
         let clipped = draw.push_clip(area).is_ok();
         let mut tooltip = Vec::new();
         let mut sliders = Vec::new();
@@ -1237,15 +1266,9 @@ impl Ui {
         if clipped {
             let _ = draw.pop_clip();
         }
-        // The vanilla list's scroll bar once the rows overflow.
-        // shortcut: x is vanilla's old `width / 2 + 124`; check against 26.3's list if it looks off.
-        let max = content + 4.0 - area[3];
-        if max > 0.0 {
-            let x = area[0] + area[2] / 2.0 + 124.0;
-            let thumb = (area[3] * area[3] / (content + 4.0)).clamp(32.0, area[3] - 8.0);
-            let y = area[1] + (self.scroll / max) * (area[3] - thumb);
-            draw.gui_nine_slice("gui/sprites/widget/scroller_background", [x, area[1], 6.0, area[3]], WHITE);
-            draw.gui_nine_slice("gui/sprites/widget/scroller", [x, y.floor(), 6.0, thumb.floor()], WHITE);
+        if let Some((track, thumb)) = bar {
+            draw.gui_nine_slice("gui/sprites/widget/scroller_background", track, WHITE);
+            draw.gui_nine_slice("gui/sprites/widget/scroller", thumb, WHITE);
         }
         (tooltip, sliders)
     }
@@ -1352,6 +1375,15 @@ impl Ui {
             self.drag = Some((s, rect));
             set_slider(c.cfg, s, slider_value(rect, at[0]));
             return true;
+        }
+        if self.is_list() {
+            let (area, rows) = (self.list_area(), self.rows(host, c).len());
+            if let Some((_, thumb)) = scroll_bar(area, rows, self.scroll).filter(|(track, _)| over(*track, at)) {
+                // Beside the thumb: it jumps to the mouse, held by its middle.
+                self.bar_grab = Some(if over(thumb, at) { at[1] - thumb[1] } else { thumb[3] / 2.0 });
+                self.drag_bar(rows, at[1]);
+                return true;
+            }
         }
         if self.is_list() && over(self.list_area(), at) {
             let area = self.list_area();
@@ -1505,13 +1537,27 @@ impl Ui {
         true
     }
 
+    fn drag_bar(&mut self, rows: usize, y: f32) {
+        if let Some(grab) = self.bar_grab {
+            self.scroll = scroll_at(self.list_area(), rows, y - grab);
+        }
+    }
+
     pub fn dragged(&mut self, host: &dyn ClientHost, c: &mut Ctx, at: [f32; 2], button: i32) -> bool {
+        if self.bar_grab.is_some() {
+            let rows = self.rows(host, c).len();
+            self.drag_bar(rows, at[1]);
+            return true;
+        }
         let Some((id, rect)) = self.drag else { return self.fields.mouse_dragged(host, at, button).handled() };
         set_slider(c.cfg, id, slider_value(rect, at[0]));
         true
     }
 
     pub fn released(&mut self, c: &mut Ctx, button: i32) -> bool {
+        if button == 0 && self.bar_grab.take().is_some() {
+            return true;
+        }
         let Some((id, _)) = self.drag.take() else { return self.fields.mouse_released(button).handled() };
         save_slider(c.cfg, id);
         true
@@ -1521,8 +1567,7 @@ impl Ui {
         if !self.is_list() {
             return false;
         }
-        let content = self.rows(host, c).len() as f32 * ROW + 4.0;
-        let max = (content - self.list_area()[3]).max(0.0);
+        let max = max_scroll(self.list_area(), self.rows(host, c).len());
         self.scroll = (self.scroll - dy as f32 * UNIT).clamp(0.0, max);
         true
     }
@@ -1745,6 +1790,35 @@ mod tests {
         set_slider(&mut cfg, Slider::Threshold, 0.0);
         assert_eq!(cfg.voice_activation_threshold, -127.0);
         assert_eq!(slider_of(&cfg, Slider::Threshold), 0.0);
+    }
+
+    #[test]
+    fn the_scroll_bar_can_be_dragged() {
+        let mut ui = Ui::new(Page::JoinGroup);
+        ui.screen = [427.0, 240.0];
+        let area = ui.list_area();
+        assert!(scroll_bar(area, 1, 0.0).is_none(), "all rows fit");
+        for rows in [5, 12, 200] {
+            let max = max_scroll(area, rows);
+            let (track, thumb) = scroll_bar(area, rows, 0.0).unwrap();
+            // Held 3 px down the thumb: it stays put, then follows to the end and no further.
+            ui.bar_grab = Some(3.0);
+            ui.drag_bar(rows, thumb[1] + 3.0);
+            assert_eq!(ui.scroll, 0.0);
+            ui.drag_bar(rows, 9999.0);
+            assert_eq!(ui.scroll, max);
+            let end = scroll_bar(area, rows, max).unwrap().1;
+            assert_eq!(end[1] + end[3], track[1] + track[3]);
+            ui.drag_bar(rows, -9999.0);
+            assert_eq!(ui.scroll, 0.0);
+            // Halfway down the track's free room is halfway through the list, thumb under the mouse.
+            let half = area[1] + (area[3] - thumb[3]) / 2.0;
+            ui.drag_bar(rows, half + 3.0);
+            assert!((ui.scroll - max / 2.0).abs() < 0.01);
+            assert_eq!(scroll_bar(area, rows, ui.scroll).unwrap().1[1], half.floor());
+        }
+        ui.open(Page::Group);
+        assert!(ui.bar_grab.is_none() && ui.scroll == 0.0);
     }
 
     #[test]
