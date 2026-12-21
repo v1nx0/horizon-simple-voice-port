@@ -2,7 +2,7 @@
 //! and connection check, keep-alives, microphone frames encoded and sent, speakers decoded into
 //! the mixer with positional gains. Game-independent; `horizon.rs` drives it.
 
-use crate::audio::{FRAME, Mixer, RATE};
+use crate::audio::{FRAME, MIC_TEST, Mixer, RATE};
 use crate::agc::Agc;
 use crate::config::Activation;
 use crate::proto::*;
@@ -411,6 +411,7 @@ impl Handle {
         (sp.at, sp.distance, sp.heard, sp.category, sp.whispering) = (at, distance, Instant::now(), category, whispering);
         let mut mixer = self.mixer.lock().unwrap_or_else(|e| e.into_inner());
         mixer.start_frames = mic.output_buffer.max(1);
+        mixer.wait_for_gain(channel);
         // An empty packet ends a sentence: what still waits for a missing packet plays first
         // (SVC's AudioPacketBuffer flush), then the next packet starts a fresh stream.
         let end = data.is_empty();
@@ -491,7 +492,7 @@ impl Handle {
             if sh.mic_test.load(Relaxed) {
                 // SVC plays back only what would be sent.
                 if sh.transmits(&m, &frame, speech, true, &mut hold) {
-                    self.mixer.lock().unwrap_or_else(|e| e.into_inner()).push(Uuid::nil(), &frame);
+                    self.mixer.lock().unwrap_or_else(|e| e.into_inner()).push(MIC_TEST, &frame);
                 }
                 stop(&mut sending, &mut encoder, &mut seq);
                 continue;
@@ -563,7 +564,7 @@ impl MicTest {
                 let frame = m.gain(&mut agc, frame, speech, true);
                 sh.level.store((((level_db(&frame) + 127.0) / 127.0) as f32).to_bits(), Relaxed);
                 if sh.transmits(&m, &frame, speech, true, &mut hold) {
-                    mx.lock().unwrap_or_else(|e| e.into_inner()).push(Uuid::nil(), &frame);
+                    mx.lock().unwrap_or_else(|e| e.into_inner()).push(MIC_TEST, &frame);
                 }
             }
         })?;

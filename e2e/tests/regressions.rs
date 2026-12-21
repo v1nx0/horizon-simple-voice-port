@@ -191,6 +191,7 @@ fn left_over(gap: Duration) -> bool {
         let late = if i >= 47 { gap } else { Duration::ZERO };
         std::thread::sleep((start + Duration::from_millis(20) * i + late).saturating_duration_since(Instant::now()));
         peer.sound(9, i as i64, &data[i as usize % data.len()]);
+        s.update_positions([0.0; 3], 0.0, 1.0, true, |_| None, |_, _| 1.0);
     }
     peer.sound(9, 50, &[]);
     std::thread::sleep(Duration::from_secs(1));
@@ -578,4 +579,26 @@ fn old_clients_see_a_player_leave() {
         assert!(matches!(FromServer::decode(channel::PLAYER_STATES, &all.2, 21), Ok(Some(FromServer::PlayerStates(l))) if l.len() == 2 && l.iter().all(|s| s.uuid != b)));
         v.close();
     }
+}
+
+#[test]
+fn a_new_voice_is_never_louder_than_its_volume() {
+    let (s, peer) = Peer::new(1000);
+    let data = peer.opus(&s);
+    let peak = || {
+        let mut out = vec![0.0; 2 * FRAME];
+        s.mixer.lock().unwrap().fill(&mut out, 2, 48_000);
+        out.iter().fold(0f32, |m, v| m.max(v.abs()))
+    };
+    // The game stutters: a turned-down player's first 200 ms arrive before its next tick.
+    for i in 0..10 {
+        peer.sound(9, i, &data[i as usize]);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(s.is_speaking(Uuid::from_u128(9)));
+    assert_eq!(peak(), 0.0, "before the tick");
+    s.update_positions([0.0; 3], 0.0, 1.0, true, |_| None, |_, _| 0.0);
+    assert!((0..3).all(|_| peak() == 0.0), "at 0%");
+    s.update_positions([0.0; 3], 0.0, 1.0, true, |_| None, |_, _| 1.0);
+    assert!((0..3).any(|_| peak() > 0.05), "at 100%");
 }

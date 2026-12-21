@@ -111,6 +111,12 @@ struct Client {
     quick_volume_was_held: bool,
     /// When the quick volume wheel last logged that it found nobody.
     quick_volume_logged: Option<std::time::Instant>,
+    /// The voice server's address, looked up off the game thread: a slow lookup froze the game.
+    connecting: Option<std::sync::mpsc::Receiver<(InitData, std::net::SocketAddr)>>,
+    /// The window had focus last tick.
+    was_focused: bool,
+    /// The voice connection dropped: joining voice again isn't joining a world.
+    dropped: bool,
     /// Our muted/disabled state went to the server since connecting.
     state_sent: bool,
     /// The toggle keys' state last tick: a toggle fires once per press, not per auto-repeat.
@@ -196,13 +202,19 @@ impl Client {
 
     fn stop(&mut self) {
         self.audio = None;
+        self.connecting = None;
         if let Some(s) = self.session.take() {
+            // The connection ends the recording: save it, and say where as if stopped by hand.
+            if let Some(r) = s.shared.recorder.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                self.saving = Some((r.dir.clone(), r.finish()));
+            }
             s.close();
         }
         self.state_sent = false;
     }
     fn reset(&mut self) {
         self.stop();
+        self.dropped = false;
         self.requested = false;
         self.last_request = None;
         self.joined_at = None;
@@ -222,6 +234,35 @@ impl Client {
         let group = self.group;
         self.reset();
         self.group = group;
+        self.dropped = true;
+    }
+
+    /// `mute_on_join`, but not for a voice connection that only dropped and came back.
+    fn mute_on_join(&mut self) {
+        let dropped = std::mem::take(&mut self.dropped);
+        if let Some(cfg) = self.config.as_mut().filter(|c| c.mute_on_join && !dropped) {
+            cfg.set_muted(true);
+        }
+    }
+
+    /// Connects once the voice server's address is known.
+    fn poll_connecting(&mut self) {
+        let Some(rx) = &self.connecting else { return };
+        let found = match rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            found => found.ok(),
+        };
+        self.connecting = None;
+        let (Some((init, addr)), Some(mic)) = (found, self.mic_settings()) else { return };
+        log::info!("Connecting to the voice server at {addr}");
+        match Session::connect(init, addr, mic) {
+            Ok(s) => {
+                let cfg = self.config.as_ref().expect("mic_settings read it");
+                self.audio = Some(Audio::start(&cfg.microphone, &cfg.speaker, Some(s.mic_sender()), s.mixer.clone()));
+                self.session = Some(s);
+            }
+            Err(e) => log::error!("Voice connection failed: {e}"),
+        }
     }
 
     /// An SVC 2.6.x server doesn't send us our own state: put ourselves in the group so the
@@ -475,13 +516,6 @@ impl log::Log for StderrLogger {
 
 // ---------------------------------------------------------------- the secret
 
-/// `voicechat:secret`: the server has voice chat; open the UDP session to it.
-/// The first 160 bytes, as hex, and the length.
-fn hex(data: &[u8]) -> String {
-    let shown: String = data.iter().take(160).map(|b| format!("{b:02x}")).collect();
-    format!("{} bytes {shown}", data.len())
-}
-
 /// SVC's OnboardingManager: once the server turns out to have voice chat, point at the menu
 /// key until set up.
 fn set_up_hint(host: &mut dyn ClientHost) {
@@ -499,8 +533,9 @@ fn set_up_hint(host: &mut dyn ClientHost) {
     let _ = host.chat_line(line);
 }
 
+/// `voicechat:secret`: the server has voice chat; open the UDP session to it.
 fn on_secret(host: &mut dyn ClientHost, data: &[u8]) {
-    let Ok(mut init) = InitData::decode(data) else { return log::warn!("Unreadable voice chat secret packet: {}", hex(data)) };
+    let Ok(mut init) = InitData::decode(data) else { return log::warn!("Unreadable voice chat secret packet ({} bytes)", data.len()) };
     let asked = with_client(|c| c.asked_version);
     init.cbc = init.legacy && asked < 20;
     log::info!("Got the voice chat secret: voice server port {} (protocol {})", init.server_port, if init.legacy { asked.min(20) } else { COMPATIBILITY_VERSION });
@@ -524,19 +559,14 @@ fn on_secret(host: &mut dyn ClientHost, data: &[u8]) {
         if !c.config(host).onboarding_finished {
             set_up_hint(host);
         }
-        let Some(mic) = c.mic_settings() else { return };
-        let addr = match (voice_host.as_str(), port).to_socket_addrs().map(|mut a| a.next()) {
-            Ok(Some(a)) => a,
-            _ => return log::error!("Can't resolve the voice server {voice_host}:{port}"),
+        let (tx, rx) = std::sync::mpsc::channel();
+        c.connecting = Some(rx);
+        let lookup = move || match (voice_host.as_str(), port).to_socket_addrs().map(|mut a| a.next()) {
+            Ok(Some(addr)) => drop(tx.send((init, addr))),
+            _ => log::error!("Can't resolve the voice server {voice_host}:{port}"),
         };
-        log::info!("Connecting to the voice server at {addr}");
-        match Session::connect(init, addr, mic) {
-            Ok(s) => {
-                let cfg = c.config.as_ref().expect("loaded above");
-                c.audio = Some(Audio::start(&cfg.microphone, &cfg.speaker, Some(s.mic_sender()), s.mixer.clone()));
-                c.session = Some(s);
-            }
-            Err(e) => log::error!("Voice connection failed: {e}"),
+        if let Err(e) = std::thread::Builder::new().name("VoiceChatLookup".into()).spawn(lookup) {
+            log::error!("Voice connection failed: {e}");
         }
     });
 }
@@ -689,12 +719,12 @@ impl Hooks for VoicechatClientMod {
             Ok(Some(m)) => m,
             Ok(None) => return,
             Err(_) => {
-                // One sample per channel is enough to see the format; a busy server sends hundreds.
+                // Once per channel; a busy server sends hundreds. Only the size: they carry names.
                 static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
                 let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
                 if !seen.contains(&p.channel) {
                     seen.push(p.channel.clone());
-                    log::warn!("Unreadable {} packet: {}", p.channel, hex(&p.data));
+                    log::warn!("Unreadable {} packet ({} bytes)", p.channel, p.data.len());
                 }
                 return;
             }
@@ -777,6 +807,12 @@ impl Hooks for VoicechatClientMod {
                 return;
             }
             c.config(host);
+            c.poll_connecting();
+            // A mouse button let go over another window is never reported: it would hold push to talk.
+            let focused = host.window_focused();
+            if std::mem::replace(&mut c.was_focused, focused) && !focused {
+                MOUSE_DOWN.store(0, Relaxed);
+            }
             if !c.requested {
                 open_log_file(host);
                 let address = host.client_session().client_server().and_then(|s| s.address).unwrap_or_default();
@@ -786,9 +822,7 @@ impl Hooks for VoicechatClientMod {
                 // server mod runs there only when installed with run_local_server on.
                 let integrated = host.client_session().client_server().is_some_and(|s| s.integrated_local);
                 c.joined_at = (!integrated).then(std::time::Instant::now);
-                if c.config(host).mute_on_join {
-                    c.config(host).set_muted(true);
-                }
+                c.mute_on_join();
                 request_secret(host, c, 1);
             } else if let Some((_, n)) = c.last_request.filter(|(at, n)| !c.server_has_voice && *n < SECRET_TRIES && at.elapsed() >= SECRET_RETRY) {
                 // A proxy (Velocity, BungeeCord) may still be moving us to the game server when the
@@ -1342,5 +1376,38 @@ mod group_tests {
         c.set_group(Some(group));
         c.reset();
         assert_eq!(c.group, None);
+    }
+
+    #[test]
+    fn a_dropped_connection_saves_the_recording_and_does_not_mute() {
+        let dir = std::env::temp_dir().join(format!("vc-drop-{}", std::process::id()));
+        let mut cfg = ClientConfig::load(&dir.join("c.properties"));
+        (cfg.mute_on_join, cfg.muted) = (true, false);
+        let mut c = Client { config: Some(cfg), ..Default::default() };
+        let muted = |c: &mut Client| {
+            c.config.as_mut().unwrap().muted = false;
+            c.mute_on_join();
+            c.config.as_ref().unwrap().muted
+        };
+        assert!(muted(&mut c), "joining mutes");
+        c.timed_out();
+        assert!(!muted(&mut c), "reconnecting doesn't");
+        assert!(muted(&mut c), "the next join does");
+        c.timed_out();
+        c.reset();
+        assert!(muted(&mut c), "so does leaving while it was down");
+
+        let init = InitData { secret: [7; 16], connection_id: Uuid::nil(), server_port: 0, player_uuid: Uuid::nil(), codec: crate::proto::Codec::Voip, mtu_size: 1275, voice_chat_distance: 48.0, keep_alive: 1000, groups_enabled: true, voice_host: String::new(), allow_recording: true, legacy: false, cbc: false };
+        let s = Session::connect(init, "127.0.0.1:9".parse().unwrap(), c.mic_settings().unwrap()).unwrap();
+        let r = crate::record::Recorder::start(&dir, "", 9).unwrap();
+        r.mono(Uuid::nil(), &[0.1; 960]);
+        let folder = r.dir.clone();
+        *s.shared.recorder.lock().unwrap() = Some(r);
+        c.session = Some(s);
+        c.timed_out();
+        let (saved, done) = c.saving.take().expect("saving");
+        assert_eq!((saved, done.recv().unwrap()), (folder.clone(), Ok(())));
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

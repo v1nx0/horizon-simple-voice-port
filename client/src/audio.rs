@@ -4,6 +4,7 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -45,6 +46,9 @@ struct Source {
     buf: VecDeque<f32>,
     gain: [f32; 2],
     playing: bool,
+    /// Its volume is known. A player's voice waits for the game's next tick to say so: before
+    /// that it would play at full volume, however far away or turned down the player is.
+    placed: bool,
     /// When audio last arrived: SVC's TalkCache counts a voice as talking for 250 ms after.
     pushed: Option<std::time::Instant>,
 }
@@ -68,7 +72,7 @@ impl Default for Mixer {
 impl Mixer {
     /// Queues decoded 48 kHz mono samples for `id`.
     pub fn push(&mut self, id: Uuid, pcm: &[f32]) {
-        let s = self.sources.entry(id).or_insert_with(|| Source { buf: VecDeque::new(), gain: [1.0; 2], playing: false, pushed: None });
+        let s = self.sources.entry(id).or_insert_with(|| Source { buf: VecDeque::new(), gain: [1.0; 2], playing: false, placed: true, pushed: None });
         s.buf.extend(pcm);
         s.pushed = Some(std::time::Instant::now());
         let over = s.buf.len().saturating_sub(MAX_FRAMES.max(2 * self.start_frames) * FRAME);
@@ -77,7 +81,12 @@ impl Mixer {
     pub fn set_gain(&mut self, id: Uuid, gain: [f32; 2]) {
         if let Some(s) = self.sources.get_mut(&id) {
             s.gain = gain;
+            s.placed = true;
         }
+    }
+    /// A voice new to the mixer stays silent until its first `set_gain`.
+    pub fn wait_for_gain(&mut self, id: Uuid) {
+        self.sources.entry(id).or_insert_with(|| Source { buf: VecDeque::new(), gain: [1.0; 2], playing: false, placed: false, pushed: None });
     }
     /// A voice's current stereo gain (what a recording of it should hear).
     pub fn gain(&self, id: Uuid) -> [f32; 2] {
@@ -85,14 +94,14 @@ impl Mixer {
     }
     /// Queues a whole sound at once, past the voice buffer's cap (the speaker test).
     pub fn play(&mut self, id: Uuid, pcm: &[f32]) {
-        self.sources.entry(id).or_insert_with(|| Source { buf: VecDeque::new(), gain: [1.0; 2], playing: false, pushed: None }).buf.extend(pcm);
+        self.sources.entry(id).or_insert_with(|| Source { buf: VecDeque::new(), gain: [1.0; 2], playing: false, placed: true, pushed: None }).buf.extend(pcm);
     }
     pub fn remove(&mut self, id: Uuid) {
         self.sources.remove(&id);
     }
-    /// Silences every voice; the speaker test keeps playing (it runs while voice chat is off).
+    /// Silences every voice; the speaker and mic tests keep playing (they run while voice chat is off).
     pub fn clear(&mut self) {
-        self.sources.retain(|id, _| *id == TEST_SOUND);
+        self.sources.retain(|id, _| *id == TEST_SOUND || *id == MIC_TEST);
     }
     /// Whether `id` has audio waiting or playing, or had some in the last 250 ms (so the
     /// talking ring doesn't flicker between packets).
@@ -104,7 +113,7 @@ impl Mixer {
         let mut out = [0.0f32; 2];
         let start = self.start_frames;
         let wait = std::time::Duration::from_millis(20 * start as u64);
-        for s in self.sources.values_mut() {
+        for s in self.sources.values_mut().filter(|s| s.placed) {
             if !s.playing {
                 // Or it waited as long as a full buffer takes: the end of a sentence, nothing more comes.
                 s.playing = s.buf.len() >= start * FRAME || (!s.buf.is_empty() && s.pushed.is_some_and(|t| t.elapsed() >= wait));
@@ -149,6 +158,16 @@ impl Mixer {
     }
 }
 
+/// A stream reported an error. On Windows any error ends the stream for good, with the device
+/// still listed (its sound format changed, say), so it must be opened again. Elsewhere only a
+/// lost device does; other errors pass.
+fn stream_failed(what: &str, e: &cpal::StreamError, broken: &AtomicBool) {
+    log::warn!("{what} error: {e}");
+    if cfg!(windows) || matches!(e, cpal::StreamError::DeviceNotAvailable) {
+        broken.store(true, Relaxed);
+    }
+}
+
 /// The open microphone and speaker; dropping it closes both.
 pub struct Audio {
     stop: Option<mpsc::Sender<()>>,
@@ -178,8 +197,9 @@ impl Audio {
             .name("VoiceChatAudio".into())
             .spawn(move || {
                 let host = cpal::default_host();
+                let broken: [Arc<AtomicBool>; 2] = Default::default();
                 let open_mic = || {
-                    open_input(&host, &mic_name, mic.clone()?)
+                    open_input(&host, &mic_name, mic.clone()?, broken[0].clone())
                         .map_err(|e| {
                             log::warn!("Microphone unavailable: {e}");
                             report("message.voicechat.microphone_unavailable", e.to_string());
@@ -187,7 +207,7 @@ impl Audio {
                         .ok()
                 };
                 let open_speaker = || {
-                    open_output(&host, &speaker_name, mixer.clone())
+                    open_output(&host, &speaker_name, mixer.clone(), broken[1].clone())
                         .map_err(|e| {
                             log::warn!("Speaker unavailable: {e}");
                             report("message.voicechat.speaker_unavailable", e.to_string());
@@ -203,16 +223,17 @@ impl Audio {
                 while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(std::time::Duration::from_secs(1)) {
                     for (i, is_input) in [(0, true), (1, false)] {
                         let now = devices(&host, is_input);
-                        if now == seen[i] {
+                        let failed = broken[i].swap(false, Relaxed);
+                        if now == seen[i] && !failed {
                             continue;
                         }
                         let (open, preferred) = if is_input { (input.as_ref().map(|s| s.1.as_str()), &mic_name) } else { (output.as_ref().map(|s| s.1.as_str()), &speaker_name) };
-                        let change = should_change(&now, open, preferred);
+                        let change = failed || should_change(&now, open, preferred);
                         seen[i] = now;
                         if !change {
                             continue;
                         }
-                        log::info!("{} devices changed; reopening", if is_input { "Microphone" } else { "Speaker" });
+                        log::info!("{} changed or failed; reopening", if is_input { "Microphone" } else { "Speaker" });
                         if is_input {
                             drop(input.take()); // close the old stream before opening another
                             input = open_mic();
@@ -290,7 +311,7 @@ fn find(devices: Result<impl Iterator<Item = cpal::Device>, cpal::DevicesError>,
     devices.ok()?.find(|d| d.name().is_ok_and(|n| n == name))
 }
 
-fn open_input(host: &cpal::Host, name: &str, mic: SyncSender<Vec<f32>>) -> Result<(cpal::Stream, String), String> {
+fn open_input(host: &cpal::Host, name: &str, mic: SyncSender<Vec<f32>>, broken: Arc<AtomicBool>) -> Result<(cpal::Stream, String), String> {
     let device = find(host.input_devices(), name).or_else(|| host.default_input_device()).ok_or("no input device")?;
     let config = device.default_input_config().map_err(|e| e.to_string())?;
     let (channels, rate) = (config.channels() as usize, config.sample_rate().0);
@@ -310,6 +331,7 @@ fn open_input(host: &cpal::Host, name: &str, mic: SyncSender<Vec<f32>>) -> Resul
         config: &cpal::StreamConfig,
         channels: usize,
         mut on_data: impl FnMut(f32) + Send + 'static,
+        broken: Arc<AtomicBool>,
     ) -> Result<cpal::Stream, cpal::BuildStreamError>
     where
         f32: FromSample<T>,
@@ -321,16 +343,16 @@ fn open_input(host: &cpal::Host, name: &str, mic: SyncSender<Vec<f32>>) -> Resul
                     on_data(f.iter().map(|s| s.to_sample::<f32>()).sum::<f32>() / channels as f32);
                 }
             },
-            |e| log::warn!("Microphone error: {e}"),
+            move |e| stream_failed("Microphone", &e, &broken),
             None,
         )
     }
     let sc = config.config();
     let stream = match config.sample_format() {
-        cpal::SampleFormat::F32 => build::<f32>(&device, &sc, channels, move |s| on_data(s)),
-        cpal::SampleFormat::I16 => build::<i16>(&device, &sc, channels, move |s| on_data(s)),
-        cpal::SampleFormat::U16 => build::<u16>(&device, &sc, channels, move |s| on_data(s)),
-        cpal::SampleFormat::I32 => build::<i32>(&device, &sc, channels, move |s| on_data(s)),
+        cpal::SampleFormat::F32 => build::<f32>(&device, &sc, channels, move |s| on_data(s), broken),
+        cpal::SampleFormat::I16 => build::<i16>(&device, &sc, channels, move |s| on_data(s), broken),
+        cpal::SampleFormat::U16 => build::<u16>(&device, &sc, channels, move |s| on_data(s), broken),
+        cpal::SampleFormat::I32 => build::<i32>(&device, &sc, channels, move |s| on_data(s), broken),
         f => return Err(format!("unsupported sample format {f}")),
     }
     .map_err(|e| e.to_string())?;
@@ -340,7 +362,7 @@ fn open_input(host: &cpal::Host, name: &str, mic: SyncSender<Vec<f32>>) -> Resul
     Ok((stream, name))
 }
 
-fn open_output(host: &cpal::Host, name: &str, mixer: Arc<Mutex<Mixer>>) -> Result<(cpal::Stream, String), String> {
+fn open_output(host: &cpal::Host, name: &str, mixer: Arc<Mutex<Mixer>>, broken: Arc<AtomicBool>) -> Result<(cpal::Stream, String), String> {
     let device = find(host.output_devices(), name).or_else(|| host.default_output_device()).ok_or("no output device")?;
     let config = device.default_output_config().map_err(|e| e.to_string())?;
     let (channels, rate) = (config.channels() as usize, config.sample_rate().0);
@@ -350,6 +372,7 @@ fn open_output(host: &cpal::Host, name: &str, mixer: Arc<Mutex<Mixer>>) -> Resul
         channels: usize,
         rate: u32,
         mixer: Arc<Mutex<Mixer>>,
+        broken: Arc<AtomicBool>,
     ) -> Result<cpal::Stream, cpal::BuildStreamError> {
         let mut scratch = Vec::new();
         device.build_output_stream(
@@ -361,16 +384,16 @@ fn open_output(host: &cpal::Host, name: &str, mixer: Arc<Mutex<Mixer>>) -> Resul
                     *d = T::from_sample(*s);
                 }
             },
-            |e| log::warn!("Speaker error: {e}"),
+            move |e| stream_failed("Speaker", &e, &broken),
             None,
         )
     }
     let sc = config.config();
     let stream = match config.sample_format() {
-        cpal::SampleFormat::F32 => build::<f32>(&device, &sc, channels, rate, mixer),
-        cpal::SampleFormat::I16 => build::<i16>(&device, &sc, channels, rate, mixer),
-        cpal::SampleFormat::U16 => build::<u16>(&device, &sc, channels, rate, mixer),
-        cpal::SampleFormat::I32 => build::<i32>(&device, &sc, channels, rate, mixer),
+        cpal::SampleFormat::F32 => build::<f32>(&device, &sc, channels, rate, mixer, broken),
+        cpal::SampleFormat::I16 => build::<i16>(&device, &sc, channels, rate, mixer, broken),
+        cpal::SampleFormat::U16 => build::<u16>(&device, &sc, channels, rate, mixer, broken),
+        cpal::SampleFormat::I32 => build::<i32>(&device, &sc, channels, rate, mixer, broken),
         f => return Err(format!("unsupported sample format {f}")),
     }
     .map_err(|e| e.to_string())?;
@@ -379,6 +402,9 @@ fn open_output(host: &cpal::Host, name: &str, mixer: Arc<Mutex<Mixer>>) -> Resul
     log::info!("Speaker: {name} ({rate} Hz, {channels} ch)");
     Ok((stream, name))
 }
+
+/// The mixer channel the mic test plays on.
+pub const MIC_TEST: Uuid = Uuid::nil();
 
 /// The mixer channel the speaker test plays on.
 pub const TEST_SOUND: Uuid = Uuid::from_u128(0x7e57);
@@ -417,6 +443,33 @@ mod tests {
         m.push(Uuid::from_u128(1), &[0.5; FRAME]);
         m.clear();
         assert!(m.active(TEST_SOUND) && !m.active(Uuid::from_u128(1)), "voice off keeps the speaker test");
+        m.push(MIC_TEST, &[0.5; FRAME]);
+        m.clear();
+        assert!(m.active(MIC_TEST), "and the mic test");
+        let broken = AtomicBool::new(false);
+        stream_failed("Speaker", &cpal::StreamError::DeviceNotAvailable, &broken);
+        assert!(broken.load(Relaxed), "a lost stream is opened again");
+    }
+
+    #[test]
+    fn a_new_voice_waits_for_its_volume() {
+        let (mut m, id) = (Mixer::default(), Uuid::from_u128(1));
+        let mut out = vec![0.0; 2 * FRAME];
+        for _ in 0..2 {
+            // Voice chat turned off and on in between forgets the volume: it waits again.
+            m.clear();
+            m.wait_for_gain(id);
+            for _ in 0..4 {
+                m.push(id, &[0.5; FRAME]);
+            }
+            m.fill(&mut out, 2, RATE);
+            // The first sample still fades out of the last round.
+            assert!(out[2..].iter().all(|v| *v == 0.0), "no volume yet");
+            m.set_gain(id, [0.5; 2]);
+            m.wait_for_gain(id);
+            m.fill(&mut out, 2, RATE);
+            assert_eq!(out[FRAME], 0.25, "nothing lost, at its own volume");
+        }
     }
 
     #[test]
