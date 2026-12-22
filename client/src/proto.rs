@@ -609,6 +609,8 @@ pub struct InitData {
     /// The server speaks protocol 18 or older (SVC 2.4.x, 2.5.x): the same secret layout as 20,
     /// but voice packets use AES/CBC. The layout can't tell: the caller sets this.
     pub cbc: bool,
+    /// Protocol 17 (SVC 2.4.x): sound packets have no channel id. The caller sets this too.
+    pub no_channel_ids: bool,
 }
 
 impl InitData {
@@ -640,6 +642,7 @@ impl InitData {
             allow_recording: r.bool()?,
             legacy,
             cbc: false,
+            no_channel_ids: false,
         };
         // A whole packet or none: the two layouts differ by 16 bytes.
         if r.remaining() != 0 {
@@ -791,6 +794,14 @@ impl VoicePacket {
         w.0
     }
 
+    /// Protocol 17's (SVC 2.4.x) sounds name only the sender, which stands in for the channel.
+    pub fn decode_v17(payload: &[u8]) -> R<Self> {
+        match payload {
+            [2..=4, rest @ ..] if rest.len() >= 16 => Self::decode(&[&payload[..17], rest].concat()),
+            _ => Self::decode(payload),
+        }
+    }
+
     pub fn decode(payload: &[u8]) -> R<Self> {
         let r = &mut Reader::new(payload);
         let category = |r: &mut Reader, flags: u8| -> R<Option<String>> { if flags & HAS_CATEGORY_MASK != 0 { Ok(Some(r.utf(16)?)) } else { Ok(None) } };
@@ -876,6 +887,19 @@ mod legacy_tests {
         w.uuid(&s.uuid).utf(&long, 512).bool(true).bool(false).i16(0);
         let Ok(Some(FromServer::AddGroup(g))) = FromServer::decode(channel::ADD_GROUP, &w.0, 17) else { panic!() };
         assert_eq!((g.name.as_str(), g.has_password, g.hidden), (long.as_str(), true, false));
+        // Protocol 17 sounds have no channel id.
+        let id = s.uuid;
+        for sound in [
+            VoicePacket::PlayerSound { channel_id: id, sender: id, data: vec![1, 2, 3], sequence_number: 7, whispering: true, distance: 48.0, category: Some("music".into()) },
+            VoicePacket::GroupSound { channel_id: id, sender: id, data: vec![], sequence_number: 8, category: None },
+            VoicePacket::LocationSound { channel_id: id, sender: id, location: [1.0, 2.0, 3.0], data: vec![9], sequence_number: 9, distance: 16.0, category: None },
+        ] {
+            let mut old = sound.encode();
+            old.drain(1..17);
+            assert_eq!(VoicePacket::decode_v17(&old), Ok(sound));
+        }
+        assert_eq!(VoicePacket::decode_v17(&[0x8]), Ok(VoicePacket::KeepAlive));
+        assert!(VoicePacket::decode_v17(&[0x2, 1]).is_err());
     }
 }
 

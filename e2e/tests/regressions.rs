@@ -70,7 +70,7 @@ impl Peer {
     fn new(keep_alive: i32) -> (Session, Self) {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let init = InitData { secret: [7; 16], connection_id: Uuid::from_u128(1), server_port: 0, player_uuid: Uuid::from_u128(2), codec: Codec::Voip, mtu_size: 1275, voice_chat_distance: 48.0, keep_alive, groups_enabled: true, voice_host: String::new(), allow_recording: true, legacy: false, cbc: false };
+        let init = InitData { secret: [7; 16], connection_id: Uuid::from_u128(1), server_port: 0, player_uuid: Uuid::from_u128(2), codec: Codec::Voip, mtu_size: 1275, voice_chat_distance: 48.0, keep_alive, groups_enabled: true, voice_host: String::new(), allow_recording: true, legacy: false, cbc: false, no_channel_ids: false };
         let s = Session::connect(init, socket.local_addr().unwrap(), mic()).unwrap();
         let (_, to) = socket.recv_from(&mut [0; 4096]).unwrap();
         let p = Self { socket, to, key: Secret::new([7; 16]) };
@@ -601,4 +601,43 @@ fn a_new_voice_is_never_louder_than_its_volume() {
     assert!((0..3).all(|_| peak() == 0.0), "at 0%");
     s.update_positions([0.0; 3], 0.0, 1.0, true, |_| None, |_, _| 1.0);
     assert!((0..3).any(|_| peak() > 0.05), "at 100%");
+}
+
+/// SVC 2.4.x (protocol 17) names no channel in its sound packets: voices were read wrong
+/// and came out as noise at full volume (about 0 dB), or not at all.
+#[test]
+fn a_svc_2_4_server_is_heard() {
+    let voice = { let (s, peer) = Peer::new(1000); peer.opus(&s) };
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let (me, talker, key) = (Uuid::from_u128(2), Uuid::from_u128(9), Secret::new([7; 16]));
+    let init = InitData { secret: [7; 16], connection_id: me, server_port: 0, player_uuid: me, codec: Codec::Voip, mtu_size: 1275, voice_chat_distance: 48.0, keep_alive: 1000, groups_enabled: true, voice_host: String::new(), allow_recording: true, legacy: true, cbc: true, no_channel_ids: true };
+    let s = Session::connect(init, socket.local_addr().unwrap(), mic()).unwrap();
+    let mut buf = [0; 4096];
+    let mut next = || {
+        let (n, from) = socket.recv_from(&mut buf).unwrap();
+        let r = &mut Reader::new(&buf[..n]);
+        assert_eq!((r.u8().unwrap(), r.uuid().unwrap()), (MAGIC_BYTE, me));
+        (key.decrypt_cbc(&r.byte_array(2048).unwrap()).unwrap(), from)
+    };
+    let (login, to) = next();
+    assert_eq!(login, [&[5][..], me.as_bytes(), &[7; 16]].concat());
+    let send = |plain: &[u8]| {
+        let mut w = Writer::default();
+        w.u8(MAGIC_BYTE).byte_array(&key.encrypt_cbc(plain));
+        socket.send_to(&w.0, to).unwrap();
+    };
+    send(&[6]);
+    while next().0 != [9] {}
+    send(&[10]);
+    for (i, data) in voice.iter().take(10).enumerate() {
+        // As SVC 2.4's PlayerSoundPacket writes it: sender, data, number, distance, flags.
+        let mut w = Writer::default();
+        w.u8(2).uuid(&talker).byte_array(data).i64(i as i64).f32(48.0).u8(0);
+        send(&w.0);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(s.is_connected());
+    let level = s.audio_level(talker);
+    assert!(s.is_speaking(talker) && (-20.0..-3.0).contains(&level), "{level} dB");
 }

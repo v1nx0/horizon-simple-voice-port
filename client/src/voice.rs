@@ -361,7 +361,7 @@ impl Handle {
             if r.u8() != Ok(MAGIC_BYTE) {
                 continue;
             }
-            let Some(packet) = r.byte_array(MAX_VOICE_CHAT_PACKET_SIZE).ok().and_then(|b| if self.init.cbc { self.secret.decrypt_cbc(&b) } else { self.secret.decrypt(&b) }).and_then(|p| VoicePacket::decode(&p).ok()) else {
+            let Some(packet) = r.byte_array(MAX_VOICE_CHAT_PACKET_SIZE).ok().and_then(|b| if self.init.cbc { self.secret.decrypt_cbc(&b) } else { self.secret.decrypt(&b) }).and_then(|p| if self.init.no_channel_ids { VoicePacket::decode_v17(&p) } else { VoicePacket::decode(&p) }.ok()) else {
                 continue;
             };
             match packet {

@@ -325,6 +325,10 @@ pub fn tr(host: &dyn ClientHost, key: &str, args: &[&str]) -> String {
 
 /// A key's name as the controls screen shows it: `key.keyboard.v` is "V".
 pub fn key_name(host: &dyn ClientHost, key: &str) -> String {
+    // Vanilla's "Button 5": a bare "5" reads as the number key.
+    if let Some(n) = key.strip_prefix("key.mouse.").filter(|n| n.parse::<u8>().is_ok()) {
+        return host.translate("key.mouse").map_or_else(|| format!("Button {n}"), |t| t.replace("%1$s", n).replace("%s", n));
+    }
     host.translate(key).unwrap_or_else(|| key.rsplit('.').next().unwrap_or(key).to_uppercase())
 }
 

@@ -190,7 +190,7 @@ The client joins Java servers running any Simple Voice Chat from 2.4 to 2.7:
 | 2.7.x | 21 | Current format. |
 | 2.6.x | 20 | No connection id (the player id stands in), no nonce in the voice handshake, older player state layout. |
 | 2.5.x | 18 | As 2.6, plus AES-CBC voice packets, `voicechat:player_state(s)` channels, categories without translation keys. |
-| 2.4.x | 17 | As 2.5, plus groups without the hidden flag. |
+| 2.4.x | 17 | As 2.5, plus groups without the hidden flag and voice packets without a channel id (the sender stands in). |
 
 The first request asks as 21. A server on another version answers "incompatible" and names its version; the client then asks again straight away in that version, and keeps it after proxy moves. Without a named version it tries 20. It never goes back to 21 after asking as 20: SVC makes one secret per stay, and its proxy plugin drops that secret if a newer request passes it first. Servers older than 2.4 (Minecraft 1.18.1 and before) are not supported.
 

@@ -64,6 +64,14 @@ fn quick_volume_target(host: &dyn ClientHost, c: &mut Client) -> Option<(Uuid, S
     Some(found)
 }
 
+/// The players the server shows us, by name, and their eye positions. On a server the game's
+/// lookup by id (`host.player`) finds only ourselves.
+fn players_near(host: &dyn ClientHost, at: [f64; 3]) -> HashMap<String, [f64; 3]> {
+    let kind = host.local_player().and_then(|p| p.entity().kind(host));
+    let near = host.client_session().client_level().and_then(|l| l.entities_in(host, at.map(|v| v - 512.0), at.map(|v| v + 512.0)));
+    near.into_iter().flatten().filter(|e| kind.is_some() && e.kind(host) == kind).filter_map(|e| Some((e.name(host)?, e.eye_position(host)?))).collect()
+}
+
 fn aimed_target(host: &dyn ClientHost, c: &Client) -> Option<(Uuid, String)> {
     let cam = host.camera()?;
     // Our own eyes; the camera's position, if the game can't say.
@@ -553,6 +561,7 @@ fn on_secret(host: &mut dyn ClientHost, data: &[u8]) {
     let Ok(mut init) = InitData::decode(data) else { return log::warn!("Unreadable voice chat secret packet ({} bytes)", data.len()) };
     let asked = with_client(|c| c.asked_version);
     init.cbc = init.legacy && asked < 20;
+    init.no_channel_ids = init.legacy && asked < 18;
     log::info!("Got the voice chat secret: voice server port {} (protocol {})", init.server_port, if init.legacy { asked.min(20) } else { COMPATIBILITY_VERSION });
     let game_host = host.client_session().client_server().and_then(|s| s.address).unwrap_or_else(|| "127.0.0.1".into());
     let (voice_host, port) = init.voice_address(split_host_port(&game_host).0);
@@ -1058,8 +1067,11 @@ impl Hooks for VoicechatClientMod {
             if cfg.disabled || !cfg.onboarding_finished {
                 s.mixer.lock().unwrap_or_else(|e| e.into_inner()).clear();
             } else if let Some(cam) = host.camera() {
+                let near = std::cell::OnceCell::new();
                 s.update_positions(cam.position, cam.yaw, cfg.voice_chat_volume as f32, cfg.audio_type != crate::config::AudioType::Off, |p| {
-                    host.player(p.as_u128()).and_then(|p| p.entity().eye_position(&*host))
+                    host.player(p.as_u128()).and_then(|p| p.entity().eye_position(&*host)).or_else(|| {
+                        near.get_or_init(|| players_near(&*host, cam.position)).get(&c.states.get(&p)?.name).copied()
+                    })
                 }, |id, category| {
                     if category.is_none() && !c.states.contains_key(&id) {
                         log_once("Heard a voice that is no known player's: no talking icon for it");
@@ -1482,7 +1494,7 @@ mod group_tests {
         c.reset();
         assert!(muted(&mut c), "so does leaving while it was down");
 
-        let init = InitData { secret: [7; 16], connection_id: Uuid::nil(), server_port: 0, player_uuid: Uuid::nil(), codec: crate::proto::Codec::Voip, mtu_size: 1275, voice_chat_distance: 48.0, keep_alive: 1000, groups_enabled: true, voice_host: String::new(), allow_recording: true, legacy: false, cbc: false };
+        let init = InitData { secret: [7; 16], connection_id: Uuid::nil(), server_port: 0, player_uuid: Uuid::nil(), codec: crate::proto::Codec::Voip, mtu_size: 1275, voice_chat_distance: 48.0, keep_alive: 1000, groups_enabled: true, voice_host: String::new(), allow_recording: true, legacy: false, cbc: false, no_channel_ids: false };
         let s = Session::connect(init, "127.0.0.1:9".parse().unwrap(), c.mic_settings().unwrap()).unwrap();
         let r = crate::record::Recorder::start(&dir, "", 9).unwrap();
         r.mono(Uuid::nil(), &[0.1; 960]);
