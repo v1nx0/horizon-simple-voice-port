@@ -85,7 +85,7 @@ Without the server mod the voice chat screen says *No speaker available* (the Ja
 - **Screens:** SVC's layout on Horizon's mod screen, drawn with our own art.
   - **Menu (V):** mute, disable and hide-icons toggles, and buttons for Settings, Groups and volumes.
   - **Settings:** volume, mic boost, mic test with a level meter, push to talk or voice, rebinding push to talk, the voice level threshold, positional sound, noise filter, speech detection, and the microphone and speaker pickers. The speaker picker has a test-sound button on the chosen speaker.
-  - **Groups:** the list to join (with a password screen for locked groups), create a group (name, optional password, normal/open/isolated), and your group's members with mute, disable, show-group-HUD and leave buttons. The group HUD lists your group's members at the top left.
+  - **Groups:** the list to join (with a password screen for locked groups), create a group (name, optional password, normal/open/isolated), and your group's members (you included) with mute, disable, show-group-HUD and leave buttons. The group HUD lists your group's members at the top left.
   - **Volumes:** a Players tab with a search box and a 0-400% slider per player (with a live level bar), and an Other tab for sounds that aren't a player's voice. Hovering a group member shows the same slider. Saved in SVC's `player-volumes.properties` and `category-volumes.properties`.
   - Player heads are the real skin faces with the hat layer.
 - **Microphone:** cpal 0.16 captures the default or configured device, downmixes and resamples to 48 kHz mono, and cuts 20 ms frames. RNNoise (the pure-Rust `nnnoiseless` port) gives each frame a speech probability and, with `denoiser` on, removes background noise. Push to talk or voice activation: automatic (speech probability 0.5 and up, `voice_activity_detection`) or by peak dB against `voice_activation_threshold`, with SVC's deactivation delays, whisper, and the empty stop packet when you stop talking.
@@ -108,6 +108,12 @@ Without the server mod the voice chat screen says *No speaker available* (the Ja
 
 All art is our own, in `client/assets/voicechat_client/textures/`. The previews below are enlarged and shown on a dark background; the game draws them at their real size. The icons from v0.4.3 and before are in an `old/` folder beside the new ones.
 
+### Old and new icons
+
+Version 0.5.0 redrew every icon in one style: a dark outline so it shows on any background, light from the top left, and no checkerboard shading. In each pair the old icon is on the left and the new one on the right, with the real size below. Prefer the old look? Switch back in **Settings > Icons**.
+
+<img src="docs/icons/old_and_new.png" alt="Every icon before (left) and after (right) the redraw" width="900">
+
 ### HUD icons
 
 Your own voice status, at the bottom left of the screen (`hud_icon_pos_x` / `hud_icon_pos_y`, scaled by `hud_icon_scale`). Shown in SVC's order: the first that applies wins. "Forced" icons carry a gold padlock: the server set that state through permissions.
@@ -124,7 +130,7 @@ Your own voice status, at the bottom left of the screen (`hud_icon_pos_x` / `hud
 
 ### Head icons
 
-Drawn next to other players' name tags, facing the camera, in SVC's order.
+Drawn next to other players' name tags, facing the camera, in SVC's order. They also show beside the floating names some servers hang on players (Donut SMP), and move out to clear a rank in the name.
 
 | Icon | File | Shown when the player is |
 | :---: | --- | --- |
@@ -206,7 +212,7 @@ The first request asks as 21. A server on another version answers "incompatible"
 
 - **Automatic gain control** is a port of SpeexDSP's AGC (BSD license, credited in `client/src/agc.rs`) with two changes: it uses RNNoise's speech probability instead of Speex's own, and it skips Speex's 20 ms delay.
 - **Kept only so the file matches SVC's:** `java_microphone_implementation`, `use_natives`, `macos_check_microphone_permission`, `freecam_mode` (Horizon has no freecam mods).
-- **Name tag details:** the head icon isn't drawn again see-through behind walls.
+- **Name tag details:** the head icon isn't drawn again see-through behind walls. The width of a rank is taken from the player list, so the icon can sit slightly off where a server's floating name differs.
 
 ## Building
 
@@ -261,7 +267,7 @@ Start the game with `play --instance <instance> --version <native build>`; witho
 - `cargo test` in `client/`: protocol mirror, mixer, resampler, panning, levels, packet reordering, device tracking, the denoiser, onboarding and the head-icon placement.
 - `cargo test` in `e2e/`: two client sessions connect to the real voice server over UDP, and an Opus-encoded tone from one reaches the other's mixer, panned to the correct side.
 
-Tested in game (2026-12-18): two Horizon clients on a WSL test server, both connected to voice chat and hearing each other.
+Tested in game (2026-12-18): two Horizon clients on a WSL test server, both connected to voice chat and hearing each other. On Donut SMP (2026-12-22): voice connects, and the talking icon shows beside a server-made name.
 
 ## Developer notes
 
