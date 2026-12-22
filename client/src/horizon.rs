@@ -274,10 +274,17 @@ impl Client {
     fn set_group(&mut self, group: Option<Uuid>) {
         self.group = group;
         if let Some(own) = self.own {
-            // shortcut: the client API has no own-name call, so the name comes from SVC's username cache; empty until a server has sent it once.
+            // Empty when no server has sent it yet: `name_own` fills it on the next tick.
             let name = self.config.as_ref().and_then(|c| c.usernames.get(&own)).cloned().unwrap_or_default();
             let s = self.states.entry(own).or_insert_with(|| PlayerState { disconnected: false, ..PlayerState::default_disconnected(own, &name) });
             s.group = group;
+        }
+    }
+
+    /// Puts our name in our own state where no server sent it.
+    fn name_own(&mut self, name: impl FnOnce() -> Option<String>) {
+        if let Some(s) = self.own.and_then(|own| self.states.get_mut(&own)).filter(|s| s.name.is_empty()) {
+            s.name = name().unwrap_or_default();
         }
     }
 
@@ -816,6 +823,7 @@ impl Hooks for VoicechatClientMod {
             }
             crate::screen::OLD_ICONS.store(c.config(host).old_icons, Relaxed);
             c.poll_connecting();
+            c.name_own(|| host.local_player()?.entity().name(&*host));
             if c.drawn_names_at.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(1)) {
                 c.drawn_names_at = Some(std::time::Instant::now());
                 c.drawn_names = host.client_session().client_tab_list().map(|l| l.entries.into_iter().map(|e| (e.name, e.display)).collect()).unwrap_or_default();
@@ -1426,6 +1434,19 @@ mod group_tests {
         c.set_group(Some(group));
         c.reset();
         assert_eq!(c.group, None);
+    }
+
+    #[test]
+    fn we_have_our_name_alone_in_a_group() {
+        let me = Uuid::from_u128(1);
+        let mut c = Client::default();
+        c.set_own(me);
+        c.set_group(Some(Uuid::from_u128(2)));
+        c.name_own(|| None);
+        assert_eq!(c.states[&me].name, "", "not known yet: tried again next tick");
+        c.name_own(|| Some("me".into()));
+        c.name_own(|| Some("other".into()));
+        assert_eq!(c.states[&me].name, "me");
     }
 
     #[test]
