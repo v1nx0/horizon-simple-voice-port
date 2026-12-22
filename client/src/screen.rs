@@ -324,7 +324,7 @@ pub fn tr(host: &dyn ClientHost, key: &str, args: &[&str]) -> String {
 }
 
 /// A key's name as the controls screen shows it: `key.keyboard.v` is "V".
-fn key_name(host: &dyn ClientHost, key: &str) -> String {
+pub fn key_name(host: &dyn ClientHost, key: &str) -> String {
     host.translate(key).unwrap_or_else(|| key.rsplit('.').next().unwrap_or(key).to_uppercase())
 }
 
@@ -1576,9 +1576,12 @@ impl Ui {
         if button == 0 && self.bar_grab.take().is_some() {
             return true;
         }
-        let Some((id, _)) = self.drag.take() else { return self.fields.mouse_released(button).handled() };
-        save_slider(c.cfg, id);
-        true
+        self.finish_drag(c.cfg) || self.fields.mouse_released(button).handled()
+    }
+
+    /// Saves the slider being dragged, if any: let go, or the screen closed under it.
+    pub fn finish_drag(&mut self, cfg: &mut ClientConfig) -> bool {
+        self.drag.take().map(|(id, _)| save_slider(cfg, id)).is_some()
     }
 
     pub fn scrolled(&mut self, host: &dyn ClientHost, c: &Ctx, dy: f64) -> bool {
@@ -1956,5 +1959,23 @@ mod onboarding_tests {
             seen.push(s);
         }
         assert_eq!(seen, [Step::Intro, Step::Speaker, Step::Mic, Step::Activation]);
+    }
+}
+
+#[cfg(test)]
+mod drag_tests {
+    use super::*;
+
+    #[test]
+    fn a_slider_held_while_the_screen_closes_is_saved() {
+        let path = std::env::temp_dir().join(format!("vc-drag-{}", std::process::id())).join("c.properties");
+        let mut cfg = ClientConfig::load(&path);
+        let mut ui = Ui::new(Page::Settings);
+        assert!(!ui.finish_drag(&mut cfg));
+        ui.drag = Some((Slider::Volume, [0.0; 4]));
+        set_slider(&mut cfg, Slider::Volume, 0.5);
+        assert!(ui.finish_drag(&mut cfg));
+        assert_eq!(ClientConfig::load(&path).voice_chat_volume, 1.5);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

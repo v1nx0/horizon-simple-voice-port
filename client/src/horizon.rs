@@ -317,6 +317,10 @@ impl Client {
     }
 
     fn restart_audio(&mut self) {
+        // A mic test with no voice connection has devices of its own: the new ones too.
+        if self.mic_test.take().is_some() {
+            self.mic_test = start_mic_test(self);
+        }
         let (Some(s), Some(cfg)) = (&self.session, &self.config) else { return };
         self.audio = None;
         self.audio = Some(Audio::start(&cfg.microphone, &cfg.speaker, Some(s.mic_sender()), s.mixer.clone()));
@@ -520,7 +524,7 @@ impl log::Log for StderrLogger {
 /// key until set up.
 fn set_up_hint(host: &mut dyn ClientHost) {
     let key = host.mod_key(MOD_ID, "voice_chat").map_or_else(|| "key.keyboard.unknown".to_owned(), |k| k.0);
-    let name = host.translate(&key).unwrap_or_else(|| key.rsplit('.').next().unwrap_or(&key).to_uppercase());
+    let name = crate::screen::key_name(host, &key);
     let mut style = mod_api::text::TextStyle::default();
     style.bold = Some(true);
     style.underlined = Some(true);
@@ -954,6 +958,9 @@ impl Hooks for VoicechatClientMod {
                 }
                 if host.mod_screen() != Some(MOD_ID) {
                     // Closed (Escape or the menu key): the mic test ends with the screen, as in SVC.
+                    if let Some(cfg) = &mut c.config {
+                        ui.finish_drag(cfg);
+                    }
                     c.ui = None;
                     if let Some(s) = &c.session {
                         s.shared.mic_test.store(false, Relaxed);
@@ -1217,7 +1224,7 @@ impl Hooks for VoicechatClientMod {
 /// SVC's DebugOverlay text; an empty line is a gap.
 fn debug_lines(host: &dyn ClientHost, c: &Client) -> Vec<String> {
     let key = host.mod_key(MOD_ID, "voice_chat").map_or_else(|| "key.keyboard.unknown".to_owned(), |k| k.0);
-    let key = host.translate(&key).unwrap_or_else(|| key.rsplit('.').next().unwrap_or(&key).to_uppercase());
+    let key = crate::screen::key_name(host, &key);
     let mut out = vec![format!("Simple Voice Chat {} debug overlay", env!("CARGO_PKG_VERSION")), format!("Press ALT + {key} to toggle"), String::new()];
     let Some(session) = &c.session else {
         out.push("Voice chat not running".into());
@@ -1376,6 +1383,20 @@ mod group_tests {
         c.set_group(Some(group));
         c.reset();
         assert_eq!(c.group, None);
+    }
+
+    #[test]
+    fn a_new_microphone_reaches_a_running_mic_test() {
+        let dir = std::env::temp_dir().join(format!("vc-mictest-{}", std::process::id()));
+        let mut c = Client { config: Some(ClientConfig::load(&dir.join("c.properties"))), ..Default::default() };
+        c.restart_audio();
+        assert!(c.mic_test.is_none(), "no test running: none starts");
+        c.mic_test = start_mic_test(&mut c);
+        let old = c.mic_test.as_ref().unwrap().0.shared.clone();
+        c.restart_audio();
+        assert!(old.closed.load(Relaxed), "the test on the old microphone ends");
+        assert!(c.mic_test.is_some(), "and goes on with the new one");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
