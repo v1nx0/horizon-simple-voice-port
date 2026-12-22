@@ -106,6 +106,10 @@ struct Client {
     /// Players drawn lately, by name: their eye position and when. The game can't look some
     /// players up by id (Donut SMP), but it draws them.
     seen_players: HashMap<String, ([f64; 3], std::time::Instant)>,
+    /// The player list's names as drawn, rank and all, by profile name: how wide a name tag is.
+    /// Read again every second.
+    drawn_names: HashMap<String, mod_api::Text>,
+    drawn_names_at: Option<std::time::Instant>,
     /// The player the held quick volume key stays on, and whether the key was held last frame.
     quick_volume_lock: Option<Uuid>,
     quick_volume_was_held: bool,
@@ -812,6 +816,10 @@ impl Hooks for VoicechatClientMod {
             }
             crate::screen::OLD_ICONS.store(c.config(host).old_icons, Relaxed);
             c.poll_connecting();
+            if c.drawn_names_at.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(1)) {
+                c.drawn_names_at = Some(std::time::Instant::now());
+                c.drawn_names = host.client_session().client_tab_list().map(|l| l.entries.into_iter().map(|e| (e.name, e.display)).collect()).unwrap_or_default();
+            }
             // A mouse button let go over another window is never reported: it would hold push to talk.
             let focused = host.window_focused();
             if std::mem::replace(&mut c.was_focused, focused) && !focused {
@@ -1045,6 +1053,9 @@ impl Hooks for VoicechatClientMod {
                 s.update_positions(cam.position, cam.yaw, cfg.voice_chat_volume as f32, cfg.audio_type != crate::config::AudioType::Off, |p| {
                     host.player(p.as_u128()).and_then(|p| p.entity().eye_position(&*host))
                 }, |id, category| {
+                    if category.is_none() && !c.states.contains_key(&id) {
+                        log_once("Heard a voice that is no known player's: no talking icon for it");
+                    }
                     // SVC's AudioChannel: a player's own volume, else its category's, else "other".
                     (if cfg.usernames.contains_key(&id) || c.states.contains_key(&id) {
                         cfg.player_volume(id)
@@ -1141,14 +1152,16 @@ impl Hooks for VoicechatClientMod {
         if event.who.local || host.hud_mode() != mod_api::HudMode::AllVisible {
             return;
         }
-        let Some(icon) = with_client(|c| nametag_icon(c, event.who.name)) else { return };
+        let Some((icon, drawn_name)) = with_client(|c| Some((nametag_icon(c, event.who.name)?, c.drawn_names.get(event.who.name).cloned()))) else { return };
+        let talking = matches!(icon, "speaker" | "whisper_speaker");
         let Some(cam) = host.camera() else { return };
         // SVC draws only beside a shown name tag: vanilla's shouldShowName and the 64-block
-        // name tag range.
+        // name tag range. Not its rule that a ridden player has no tag: servers hang their own
+        // tags on players as riders (text displays), and the icon belongs beside those too.
         // shortcut: team name tag rules and see-friendly-invisibles aren't readable on the client; add when the API has them.
         let Some(entity) = host.entity(event.player.id) else { return };
         let spectating = host.local_player().and_then(|p| p.is_spectator(host)).unwrap_or(false);
-        if (entity.is_invisible(host) == Some(true) && !spectating) || entity.is_vehicle(host) == Some(true) {
+        if entity.is_invisible(host) == Some(true) && !spectating {
             return;
         }
         if entity.position(host).is_some_and(|p| (0..3).map(|i| (p[i] - cam.position[i]).powi(2)).sum::<f64>() > 64.0 * 64.0) {
@@ -1157,9 +1170,17 @@ impl Hooks for VoicechatClientMod {
         // The name tag sits half a block over the entity's current height (crouching, swimming,
         // scale and babies included).
         let height = entity.dimensions(host).map_or(1.8, |d| d[1]) as f32 + 0.5;
-        let Ok(width) = event.draw.text_width(&mod_api::Text::literal(event.who.name)) else { return };
+        let plain = event.draw.text_width(&mod_api::Text::literal(event.who.name)).unwrap_or(6.0 * event.who.name.len() as f32);
+        let width = tag_width(plain, drawn_name.and_then(|n| event.draw.text_width(&n).ok()));
         let quad = nametag_quad(event.player.body_yaw, cam.yaw, cam.pitch, (width / 2.0).floor() + 2.0, height);
-        event.draw.quad(&crate::screen::icon_path("entity/nametag", icon), quad, [0.0, 0.0, 16.0, 16.0], 0xFFFFFF);
+        let drawn = event.draw.quad(&crate::screen::icon_path("entity/nametag", icon), quad, [0.0, 0.0, 16.0, 16.0], 0xFFFFFF);
+        if talking {
+            log_once(match (drawn, entity.is_vehicle(host) == Some(true)) {
+                (true, false) => "Talking icon drawn by a name tag",
+                (true, true) => "Talking icon drawn by a server's own name tag",
+                (false, _) => "Talking icon not drawn: no texture",
+            });
+        }
     }
 
     fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
@@ -1261,6 +1282,22 @@ fn flow(handled: Option<bool>) -> Flow {
     if handled == Some(true) { Flow::Cancel } else { Flow::Continue }
 }
 
+/// Logs `what` the first time only.
+fn log_once(what: &'static str) {
+    static SEEN: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&what) {
+        seen.push(what);
+        log::info!("{what}");
+    }
+}
+
+/// A name tag's width: the name as the server decorates it, when wider than the plain one. A
+/// player list line can carry more than the tag does, so at most 80 pixels wider.
+fn tag_width(plain: f32, drawn: Option<f32>) -> f32 {
+    drawn.unwrap_or(plain).clamp(plain, plain + 80.0)
+}
+
 /// Which icon SVC puts by a player's name, in its order; None for none.
 fn nametag_icon(c: &Client, name: &str) -> Option<&'static str> {
     let cfg = c.config.as_ref()?;
@@ -1316,6 +1353,12 @@ fn nametag_quad(body_yaw: f32, cam_yaw: f32, cam_pitch: f32, offset: f32, height
 
 #[cfg(test)]
 mod nametag_tests {
+    #[test]
+    fn the_icon_clears_a_rank_in_the_name() {
+        let w = super::tag_width;
+        assert_eq!((w(40.0, None), w(40.0, Some(70.0)), w(40.0, Some(20.0)), w(40.0, Some(500.0))), (40.0, 70.0, 40.0, 120.0));
+    }
+
     #[test]
     fn icon_faces_the_camera_right_of_the_name() {
         // Camera and body both facing south (+z): screen right is world -x, which is the body's -x.
