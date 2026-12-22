@@ -52,6 +52,8 @@ pub struct ClientConfig {
     pub vad: bool,
     pub denoiser: bool,
     pub hide_icons: bool,
+    /// Ours: draw the icons from before they were redrawn.
+    pub old_icons: bool,
     pub show_group_hud: bool,
     pub audio_type: AudioType,
     /// SVC's group HUD: your own head too, its scale, down (vertical) or across, and where;
@@ -137,6 +139,7 @@ impl ClientConfig {
             e!("use_natives", "true", "Kept for compatibility with the Java mod's file; this client has no native libraries"),
             e!("freecam_mode", "CAMERA", "With a freecam: CAMERA hears around the camera, PLAYER around your player"),
             e!("mute_on_join", "false", "Start muted every time you join a world"),
+            e!("old_icons", "false", "Use the old voice chat icons instead of the new ones"),
         ];
         let v = load(path, &["Voice chat client settings".to_owned()], &entries);
         Self {
@@ -154,6 +157,7 @@ impl ClientConfig {
             vad: boolean(&v, "voice_activity_detection", true),
             denoiser: boolean(&v, "denoiser", true),
             hide_icons: boolean(&v, "hide_icons", false),
+            old_icons: boolean(&v, "old_icons", false),
             show_group_hud: boolean(&v, "show_group_hud", true),
             audio_type: AudioType::ALL.into_iter().find(|a| a.name() == v["audio_type"].trim()).unwrap_or(AudioType::Normal),
             show_own_group_icon: boolean(&v, "show_own_group_icon", true),

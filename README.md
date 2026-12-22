@@ -99,13 +99,14 @@ Without the server mod the voice chat screen says *No speaker available* (the Ja
 - **Recording:** the record button on the main screen (when the server allows recording) and the Toggle Recording key write one 320 kbps stereo MP3 per player to `voicechat_recordings/<time>/` (or `recording_destination`), lined up on one timeline. `recording_quality` works as in SVC (LAME's `-q`: 0-2 full noise shaping, higher numbers less, 7-9 none) through a vendored copy of the pure-Rust `rusty_mp3` encoder (Apache-2.0, `client/src/mp3/`) with that setting added. Settings > Recordings folder picks the folder (type or paste a path; Default goes back to `voicechat_recordings`; Open folder shows it). Folders are named in UTC time, with the running time and disk estimate between the buttons. Click the saved folder in chat to open it.
 - **Debug overlay:** Alt + the menu key (V) shows SVC's debug overlay.
 - **Quick player volume** (ours, not in SVC): hold Left Alt while looking at a player, then scroll to change their volume in 10% steps, 0 to 400%; it stays on that player until you let go. A grey Minecraft-style panel over the hotbar shows their head, name and volume on a bar notched at each 100%. Settings > Volume key picks the key (a keyboard key or a mouse button; Escape turns it off). Saved like the Volumes screen's sliders.
+- **Old icons** (ours, not in SVC): Settings > Icons switches between the new icons and the ones from v0.4.3 and before (`old_icons` in the config).
 - **First-run setup:** SVC's onboarding screens (introduction, skip, speaker, microphone, push to talk or voice activation, finish), shown by any voice chat key until done, with SVC's chat hint on joining. Ctrl+Alt+V starts it again.
 - **Config:** `config/voicechat/voicechat-client.properties`, with all of SVC's keys and defaults (including `mute_on_join`, `show_nametag_icons`, `show_hud_icons`, `show_fake_players_disconnected`). Comments are ours.
 - **Light on the CPU:** RNNoise costs about 81 µs per 20 ms frame and runs only for frames that can be heard. The device check takes about 6 ms once a second, on the audio thread.
 
 ## Icons and textures
 
-All art is our own, in `client/assets/voicechat_client/textures/`. The previews below are enlarged and shown on a dark background; the game draws them at their real size.
+All art is our own, in `client/assets/voicechat_client/textures/`. The previews below are enlarged and shown on a dark background; the game draws them at their real size. The icons from v0.4.3 and before are in an `old/` folder beside the new ones.
 
 ### HUD icons
 

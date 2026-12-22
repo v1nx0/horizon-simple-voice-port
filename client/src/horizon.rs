@@ -806,7 +806,7 @@ impl Hooks for VoicechatClientMod {
                 }
                 return;
             }
-            c.config(host);
+            crate::screen::OLD_ICONS.store(c.config(host).old_icons, Relaxed);
             c.poll_connecting();
             // A mouse button let go over another window is never reported: it would hold push to talk.
             let focused = host.window_focused();
@@ -1152,7 +1152,7 @@ impl Hooks for VoicechatClientMod {
         let height = entity.dimensions(host).map_or(1.8, |d| d[1]) as f32 + 0.5;
         let Ok(width) = event.draw.text_width(&mod_api::Text::literal(event.who.name)) else { return };
         let quad = nametag_quad(event.player.body_yaw, cam.yaw, cam.pitch, (width / 2.0).floor() + 2.0, height);
-        event.draw.quad(&format!("voicechat_client:entity/nametag/{icon}"), quad, [0.0, 0.0, 16.0, 16.0], 0xFFFFFF);
+        event.draw.quad(&crate::screen::icon_path("entity/nametag", icon), quad, [0.0, 0.0, 16.0, 16.0], 0xFFFFFF);
     }
 
     fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
@@ -1206,7 +1206,7 @@ impl Hooks for VoicechatClientMod {
         let [x, y] = [if pos[0] < 0.0 { w + pos[0] } else { pos[0] }, if pos[1] < 0.0 { h + pos[1] } else { pos[1] }];
         let size = 16.0 * scale;
         let dst = [if pos[0] < 0.0 { x - size } else { x }, if pos[1] < 0.0 { y - size } else { y }, size, size];
-        if !draw.sprite(&format!("{MOD_ID}:gui/sprites/hud/{name}"), [0.0, 0.0, 16.0, 16.0], dst, None) {
+        if !draw.sprite(&crate::screen::icon_path("gui/sprites/hud", name), [0.0, 0.0, 16.0, 16.0], dst, None) {
             // No texture (resources not loaded yet): a plain marker in the same place.
             let colour = if name == "microphone" || name == "whisper" { 0xFF4CAF50 } else { 0xFFE53935 };
             draw.fill(dst, colour);

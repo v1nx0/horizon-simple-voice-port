@@ -136,6 +136,7 @@ enum Act {
     Activation,
     Ptt,
     QuickVolumeKey,
+    OldIcons,
     AudioType,
     Devices(bool),
     Back,
@@ -501,8 +502,16 @@ fn volume_label(tr: &dyn Fn(&str, &[&str]) -> String, value: f64) -> String {
     tr("message.voicechat.volume_amplification", &[&format!("{}{amp}%", if amp > 0 { "+" } else { "" })])
 }
 
+/// The `old_icons` setting, as of the last tick.
+pub static OLD_ICONS: AtomicBool = AtomicBool::new(false);
+
+/// The texture of icon `name` in `dir`: the old one, in `old/` there, if so set.
+pub fn icon_path(dir: &str, name: &str) -> String {
+    format!("{MOD_ID}:{dir}/{}{name}", if OLD_ICONS.load(Relaxed) { "old/" } else { "" })
+}
+
 fn icon_sprite(name: &str) -> String {
-    format!("{MOD_ID}:gui/sprites/icons/{name}")
+    icon_path("gui/sprites/icons", name)
 }
 
 impl Ui {
@@ -867,6 +876,9 @@ impl Ui {
                 out.push(w([x, row(8.0), half, 20.0], Kind::Button(tr(host, "cloth_config.voicechat.config.recording_destination", &[])), Act::RecordingFolder, true, None));
                 // Ours: the quick player volume key, beside it.
                 out.push(w([l + 248.0 / 2.0 + 1.0, row(8.0), half, 20.0], Kind::Label(key_label(QUICK_VOLUME, "message.voicechat.quick_volume_key")), Act::QuickVolumeKey, true, Some(tr(host, "message.voicechat.quick_volume_key.tooltip", &[]))));
+                // Ours: the icons from before they were redrawn.
+                let icons = tr(host, if cfg.old_icons { "message.voicechat.icons.old" } else { "message.voicechat.icons.new" }, &[]);
+                out.push(w([x, row(9.0), width, 20.0], Kind::Button(tr(host, "message.voicechat.icons", &[&icons])), Act::OldIcons, true, None));
                 out
             }
             Page::JoinGroup => vec![w([l + 7.0, t + ys - 27.0, xs - 14.0, 20.0], Kind::Button(tr(host, "message.voicechat.create_group_button", &[])), Act::OpenCreate, true, None)],
@@ -1443,6 +1455,10 @@ impl Ui {
                 cfg.hide_icons = !cfg.hide_icons;
                 cfg.save("hide_icons", cfg.hide_icons);
             }
+            Act::OldIcons => {
+                cfg.old_icons = !cfg.old_icons;
+                cfg.save("old_icons", cfg.old_icons);
+            }
             Act::GroupHud => {
                 cfg.show_group_hud = !cfg.show_group_hud;
                 cfg.save("show_group_hud", cfg.show_group_hud);
@@ -1846,6 +1862,25 @@ mod tests {
         ui.joined(None, false);
         assert_eq!(ui.page, Page::JoinGroup);
         assert!(!valid_group_name(" Team") && valid_group_name("Team 1"));
+    }
+
+    #[test]
+    fn every_icon_has_an_old_one() {
+        for dir in ["entity/nametag", "gui/sprites/hud", "gui/sprites/icons"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/voicechat_client/textures").join(dir);
+            // A PNG's width and height: the code draws parts of them by pixel.
+            let size = |p: std::path::PathBuf| std::fs::read(&p).unwrap_or_else(|e| panic!("{p:?}: {e}"))[16..24].to_vec();
+            let icons: Vec<_> = std::fs::read_dir(&path).unwrap().map(|f| f.unwrap().file_name()).filter(|n| n != "old").collect();
+            assert!(icons.len() >= 7);
+            for icon in icons {
+                assert_eq!(size(path.join(&icon)), size(path.join("old").join(&icon)), "{dir} {icon:?}");
+            }
+        }
+        assert_eq!(icon_path("gui/sprites/hud", "whisper"), "voicechat_client:gui/sprites/hud/whisper");
+        OLD_ICONS.store(true, Relaxed);
+        let old = icon_path("gui/sprites/hud", "whisper");
+        OLD_ICONS.store(false, Relaxed);
+        assert_eq!(old, "voicechat_client:gui/sprites/hud/old/whisper");
     }
 
     #[test]
