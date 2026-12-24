@@ -641,3 +641,60 @@ fn a_svc_2_4_server_is_heard() {
     let level = s.audio_level(talker);
     assert!(s.is_speaking(talker) && (-20.0..-3.0).contains(&level), "{level} dB");
 }
+
+/// Voice can connect before the server's next tick lists the player: everyone else must still
+/// see them connected afterwards.
+#[test]
+fn connecting_before_the_first_tick_still_shows_as_connected() {
+    let v = server("early");
+    let me = Uuid::from_u128(1);
+    let mut g = FakeGame { players: vec![me], ..Default::default() };
+    v.on_player_logged_in(&mut g, me);
+    ask(&v, &mut g, me, ToServer::RequestSecret { compatibility_version: 21 });
+    let s = Session::connect(secret_for(&g, me), ([127, 0, 0, 1], v.port()).into(), mic()).unwrap();
+    let t = Instant::now();
+    while !s.is_connected() {
+        assert!(t.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for tick in 1..4 {
+        v.tick(&mut g, vec![snap(me)], tick);
+    }
+    let last = g.sent.iter().rev().find(|(_, ch, _)| ch == channel::PLAYER_STATE).expect("a state");
+    assert!(!PlayerState::read(&mut ByteReader::new(&last.2)).unwrap().disconnected);
+    v.close();
+}
+
+/// A recording hears what you hear: a player turned down to 0% was recorded at full volume until
+/// the game's next tick, each time they spoke up after ten quiet seconds.
+#[test]
+fn a_recording_is_never_louder_than_what_you_hear() {
+    use mod_voicechat_client::{mp3::Mp3Decoder, record::Recorder};
+    let (s, peer) = Peer::new(1000);
+    let data = peer.opus(&s);
+    let dir = std::env::temp_dir().join(format!("vc-loud-{}", std::process::id()));
+    let r = Recorder::start(&dir, "", 9).unwrap();
+    let folder = r.dir.clone();
+    *s.shared.recorder.lock().unwrap() = Some(r);
+    for i in 0..3 {
+        peer.sound(9, i, &data[i as usize]);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    s.update_positions([0.0; 3], 0.0, 1.0, true, |_| None, |_, _| 0.0);
+    for i in 3..10 {
+        peer.sound(9, i, &data[i as usize]);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let r = s.shared.recorder.lock().unwrap().take().unwrap();
+    r.finish().recv().unwrap().unwrap();
+    let mut peak = 0f32;
+    for f in std::fs::read_dir(&folder).unwrap() {
+        let mut dec = Mp3Decoder::new();
+        dec.push(&std::fs::read(f.unwrap().path()).unwrap());
+        while let Ok(a) = dec.next_frame() {
+            peak = a.samples.iter().fold(peak, |m, v| m.max(v.abs()));
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    assert!(peak < 0.01, "a player at 0% was recorded at {peak}");
+}

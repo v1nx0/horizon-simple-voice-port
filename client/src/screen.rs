@@ -324,11 +324,15 @@ pub struct Ui {
 
 /// The selected language's text for `key`, its `%s` filled from `args`.
 pub fn tr(host: &dyn ClientHost, key: &str, args: &[&str]) -> String {
-    let mut s = host.translate(key).unwrap_or_else(|| key.to_owned());
-    for a in args {
-        s = s.replacen("%s", a, 1);
+    let text = host.translate(key).unwrap_or_else(|| key.to_owned());
+    let (mut parts, mut args) = (text.split("%s"), args.iter());
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    // In one pass: an argument (a group's name) may hold a "%s" of its own.
+    for part in parts {
+        out += args.next().copied().unwrap_or("%s");
+        out += part;
     }
-    s
+    out
 }
 
 /// A key's name as the controls screen shows it: `key.keyboard.v` is "V".
@@ -785,7 +789,8 @@ impl Ui {
             w([x, y, 20.0, 20.0], Kind::Icon("speaker_button", cfg.disabled || !c.can_enable), Act::Disable, c.can_enable && !force_disabled, tooltip)
         };
         // The microphone widgets the settings and the voice activation setup share.
-        let gain = cfg.microphone_gain.round();
+        // `+ 0.0` turns -0 into 0, which would read "-0 dB".
+        let gain = cfg.microphone_gain.round() + 0.0;
         let gain_slider = |r| Widget {
             tooltip: (gain > 10.0).then(|| coloured(tr(host, "message.voicechat.microphone_gain.warning", &["10"]), "red")),
             ..w(r, Kind::Slider(Slider::Gain, slider_of(cfg, Slider::Gain), tr(host, "message.voicechat.microphone_gain", &[&gain.to_string()]), if gain > 10.0 { RED } else { WHITE }), Act::None, true, None)
@@ -819,7 +824,7 @@ impl Ui {
         let vad = |r| w(r, Kind::Push(tr(host, "message.voicechat.voice_activation_detection", &[&vad_word])), Act::Vad, true, None);
         let voice = cfg.activation == Activation::Voice;
         let threshold_slider = |r, active: bool| {
-            let db = cfg.voice_activation_threshold.round();
+            let db = cfg.voice_activation_threshold.round() + 0.0;
             let threshold = slider_of(cfg, Slider::Threshold);
             Widget {
                 tooltip: (active && threshold >= 1.0).then(|| coloured(tr(host, "message.voicechat.voice_activation.disabled", &[]), "red")),
@@ -1988,6 +1993,49 @@ mod drag_tests {
         set_slider(&mut cfg, Slider::Volume, 0.5);
         assert!(ui.finish_drag(&mut cfg));
         assert_eq!(ClientConfig::load(&path).voice_chat_volume, 1.5);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+    use mod_api::{Host, prelude::ConfigClientHost};
+
+    /// The game with our English texts and nothing else.
+    struct English;
+    impl Host for English {}
+    mod_api::impl_host_areas!(English);
+    impl ClientHost for English {}
+    mod_api::impl_client_host_areas!(English, except(config));
+    impl ConfigClientHost for English {
+        fn translate(&self, key: &str) -> Option<String> {
+            let text = include_str!("../assets/voicechat_client/lang/en_us.json");
+            let line = text.lines().find(|l| l.trim_start().starts_with(&format!("\"{key}\":")))?;
+            Some(line.split_once(": \"")?.1.trim_end().trim_end_matches(',').trim_end_matches('"').to_owned())
+        }
+    }
+
+    #[test]
+    fn a_group_named_percent_s_keeps_its_name() {
+        let g = ClientGroup { id: Uuid::nil(), name: "100%s".into(), has_password: false, persistent: false, hidden: false, kind: GroupType::Open };
+        assert!(valid_group_name(&g.name));
+        assert_eq!(group_title(&English, &g), format!("100%s ({})", tr(&English, type_key(GroupType::Open), &[])));
+    }
+
+    #[test]
+    fn a_slider_near_zero_does_not_read_minus_zero() {
+        let path = std::env::temp_dir().join(format!("vc-minus-{}", std::process::id())).join("c.properties");
+        let mut cfg = ClientConfig::load(&path);
+        let mut ui = Ui::new(Page::Onboarding(Step::Voice));
+        ui.screen = [427.0, 240.0];
+        // A pixel left of 0 dB on the 147 wide gain slider, and half of one on the threshold's.
+        set_slider(&mut cfg, Slider::Gain, slider_value([0.0, 0.0, 147.0, 20.0], 4.0 + 86.0));
+        set_slider(&mut cfg, Slider::Threshold, slider_value([0.0, 0.0, 228.0, 20.0], 4.0 + 219.5));
+        let (groups, states, categories) = Default::default();
+        let c = Ctx { cfg: &mut cfg, session: None, groups: &groups, states: &states, group: None, own: None, groups_enabled: true, categories: &categories, test: None, can_enable: true };
+        let labels: Vec<_> = ui.widgets(&English, &c).into_iter().filter_map(|w| match w.kind { Kind::Slider(_, _, label, _) => Some(label), _ => None }).collect();
+        assert!(labels.iter().any(|l| l == "Microphone Gain: 0 dB") && labels.iter().any(|l| l == "Voice Activation Threshold: 0 dB"), "{labels:?}");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

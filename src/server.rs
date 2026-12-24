@@ -446,8 +446,9 @@ impl Voice {
                 log::info!("Voice connection check passed for {player}");
                 if let Some(p) = core.players.get(&player) {
                     log::info!("{} ({player}) is connected to voice chat", p.name);
-                    core.tasks.push(Task::VoiceConnected(player));
                 }
+                // Even if no tick has listed the player yet, or they'd show as disconnected for good.
+                core.tasks.push(Task::VoiceConnected(player));
                 self.send_packet(&core, &VoicePacket::ConnectionCheckAck, &player);
                 return;
             }
