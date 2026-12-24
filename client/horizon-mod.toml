@@ -1,6 +1,6 @@
 id = "voicechat_client"
 name = "Voice Chat (client, Simple Voice Chat compatible)"
-version = "0.5.0"
+version = "0.5.1"
 description = "Proximity voice chat client for Horizon. Talks to any server running Simple Voice Chat 2.4 to 2.7 (compatibility versions 17 to 21) or this port's server mod."
 authors = []
 api = "0.2"

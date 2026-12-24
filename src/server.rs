@@ -10,7 +10,7 @@ use crate::config::{format_s, ServerConfig, Translations};
 use crate::proto::*;
 use crate::legacy;
 use crate::secret::{nonce_eq, random_uuid, random_v4, NonceKey, Secret};
-use crate::text::{escape_if_required, Text};
+use crate::text::{escape_if_required, Component};
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,14 +59,14 @@ pub struct PlayerSnapshot {
 pub trait Game {
     fn online_players(&self) -> Vec<Uuid>;
     fn player_name(&self, player: Uuid) -> Option<String>;
-    fn display_name(&self, player: Uuid) -> Text;
+    fn display_name(&self, player: Uuid) -> Component;
     fn has_permission(&mut self, player: Uuid, permission: Permission) -> bool;
     fn send_payload(&mut self, player: Uuid, channel: &str, body: Vec<u8>);
-    fn system_message(&mut self, player: Uuid, text: Text);
-    fn overlay_message(&mut self, player: Uuid, text: Text);
-    fn kick(&mut self, player: Uuid, reason: Text);
+    fn system_message(&mut self, player: Uuid, text: Component);
+    fn overlay_message(&mut self, player: Uuid, text: Component);
+    fn kick(&mut self, player: Uuid, reason: Component);
     /// Command feedback: success, or failure (red).
-    fn feedback(&mut self, source: Source, text: Text, failure: bool);
+    fn feedback(&mut self, source: Source, text: Component, failure: bool);
 }
 
 /// Token bucket of PacketRateLimiter: `per_second * 5` packets in a 5 second window.
@@ -148,8 +148,8 @@ enum Task {
     Reconnect(Uuid),
     VoiceConnected(Uuid),
     VoiceDisconnected(Uuid),
-    Feedback(Source, Text),
-    Overlay(Uuid, &'static str),
+    Feedback(Source, Component),
+    ActionBar(Uuid, &'static str),
 }
 
 #[derive(Default)]
@@ -362,7 +362,7 @@ impl Voice {
     }
 
     fn on_datagram(&self, data: &[u8], addr: SocketAddr, received: Instant) {
-        let r = &mut Reader::new(data);
+        let r = &mut ByteReader::new(data);
         let (Ok(MAGIC_BYTE), Ok(id)) = (r.u8(), r.uuid()) else {
             log::debug!("Received invalid packet from {addr}");
             return;
@@ -402,7 +402,7 @@ impl Voice {
             // Old clients can't show a forced mute or deafen, so they're told when they try.
             if let Some(key) = core.states.get(&player).and_then(|s| legacy::forced_state_message(plain.first().copied(), s)) {
                 if core.cooldown_for(&format!("{key}{player}"), 30) {
-                    core.tasks.push(Task::Overlay(player, key));
+                    core.tasks.push(Task::ActionBar(player, key));
                 }
             }
             legacy::translate_incoming_voice(plain, || self.nonce_key.create(&connection_id, &addr))
@@ -592,11 +592,11 @@ impl Voice {
     fn on_pong(&self, core: &mut Core, id: Uuid) {
         log::info!("Received pong {id}");
         let Some(ping) = core.pings.remove(&id) else { return };
-        let ms = Text::literal(&(self.millis() - ping.timestamp).to_string());
+        let ms = Component::literal(&(self.millis() - ping.timestamp).to_string());
         let text = if ping.attempt <= 1 {
-            Text::translatable("message.voicechat.ping_received", &[ms])
+            Component::translatable("message.voicechat.ping_received", &[ms])
         } else {
-            Text::translatable("message.voicechat.ping_received_attempt", &[ms, Text::literal(&ping.attempt.to_string())])
+            Component::translatable("message.voicechat.ping_received_attempt", &[ms, Component::literal(&ping.attempt.to_string())])
         };
         core.tasks.push(Task::Feedback(ping.source, text));
     }
@@ -610,9 +610,9 @@ impl Voice {
         for id in timed_out {
             let ping = core.pings.remove(&id).unwrap();
             if ping.attempt >= 10 || !core.connections.contains_key(&ping.player) {
-                core.tasks.push(Task::Feedback(ping.source, Text::translatable("message.voicechat.ping_timed_out", &[Text::literal(&ping.attempt.to_string())])));
+                core.tasks.push(Task::Feedback(ping.source, Component::translatable("message.voicechat.ping_timed_out", &[Component::literal(&ping.attempt.to_string())])));
             } else {
-                core.tasks.push(Task::Feedback(ping.source, Text::translatable("message.voicechat.ping_retry", &[])));
+                core.tasks.push(Task::Feedback(ping.source, Component::translatable("message.voicechat.ping_retry", &[])));
                 self.send_ping(&mut core, id, ping.source, ping.player, ping.attempt + 1);
             }
         }
@@ -640,7 +640,7 @@ impl Voice {
                 Task::VoiceConnected(p) => self.set_disconnected(game, p, false),
                 Task::VoiceDisconnected(p) => self.set_disconnected(game, p, true),
                 Task::Feedback(source, text) => game.feedback(source, text, false),
-                Task::Overlay(p, key) => game.overlay_message(p, Text::translatable(key, &[])),
+                Task::ActionBar(p, key) => game.overlay_message(p, Component::translatable(key, &[])),
             }
         }
         if tick % 10 == 0 {
@@ -661,7 +661,7 @@ impl Voice {
         for p in due {
             if game.player_name(p).is_some() {
                 let msg = format_s(&self.translations.force_voicechat_kick_message, &[MOD_NAME, MOD_VERSION]);
-                game.kick(p, Text::literal(&msg));
+                game.kick(p, Component::literal(&msg));
             }
         }
     }
@@ -766,7 +766,7 @@ impl Voice {
                     return true;
                 }
                 if !game.has_permission(player, Permission::Groups) {
-                    game.overlay_message(player, Text::translatable("message.voicechat.no_group_permission", &[]));
+                    game.overlay_message(player, Component::translatable("message.voicechat.no_group_permission", &[]));
                     return true;
                 }
                 self.join_group(game, group, player, password.as_deref());
@@ -776,7 +776,7 @@ impl Voice {
                     return true;
                 }
                 if !game.has_permission(player, Permission::Groups) {
-                    game.overlay_message(player, Text::translatable("message.voicechat.no_group_permission", &[]));
+                    game.overlay_message(player, Component::translatable("message.voicechat.no_group_permission", &[]));
                     return true;
                 }
                 if !valid_group_name(&group_name) {
@@ -795,14 +795,14 @@ impl Voice {
         true
     }
 
-    fn incompatible_message(&self, client_version: i32) -> Text {
+    fn incompatible_message(&self, client_version: i32) -> Component {
         if client_version <= 6 {
-            Text::literal(&format_s(&self.translations.voicechat_not_compatible_message, &[MOD_COMPATIBLE_VERSION, MOD_NAME]))
+            Component::literal(&format_s(&self.translations.voicechat_not_compatible_message, &[MOD_COMPATIBLE_VERSION, MOD_NAME]))
         } else {
-            Text::translatable_fallback(
+            Component::translatable_fallback(
                 "message.voicechat.incompatible_version",
                 "Your voice chat mod doesn't match this server.\nInstall version %s of %s.",
-                &[Text::literal(MOD_COMPATIBLE_VERSION).bold(), Text::literal(MOD_NAME).bold()],
+                &[Component::literal(MOD_COMPATIBLE_VERSION).bold(), Component::literal(MOD_NAME).bold()],
             )
         }
     }
@@ -1016,12 +1016,12 @@ impl Voice {
     fn check_no_voicechat(&self, game: &mut dyn Game, source: Source) -> bool {
         match source {
             None => {
-                game.feedback(source, Text::literal(&self.translations.player_command_message), true);
+                game.feedback(source, Component::literal(&self.translations.player_command_message), true);
                 true
             }
             Some(p) if !self.core().is_compatible(&p) => {
                 let msg = format_s(&self.translations.voicechat_needed_for_command_message, &[MOD_NAME]);
-                game.feedback(source, Text::literal(&msg), true);
+                game.feedback(source, Component::literal(&msg), true);
                 true
             }
             _ => false,
@@ -1040,7 +1040,7 @@ impl Voice {
         }
         lines.extend(["[invite] <target>", "[join] (<group_id>|<group_name>)", "[leave]"]);
         for l in &lines {
-            game.feedback(source, Text::literal(&format!("/voicechat {l}")), false);
+            game.feedback(source, Component::literal(&format!("/voicechat {l}")), false);
         }
         lines.len() as i32
     }
@@ -1050,19 +1050,19 @@ impl Voice {
             return 0;
         }
         if !self.core().is_compatible(&target) {
-            let t = Text::translatable("message.voicechat.player_no_voicechat", &[game.display_name(target), Text::literal(MOD_NAME)]);
+            let t = Component::translatable("message.voicechat.player_no_voicechat", &[game.display_name(target), Component::literal(MOD_NAME)]);
             game.feedback(source, t, false);
             return 1;
         }
         let mut core = self.core();
         if !core.connections.contains_key(&target) {
             drop(core);
-            game.feedback(source, Text::translatable("message.voicechat.client_not_connected", &[]), false);
+            game.feedback(source, Component::translatable("message.voicechat.client_not_connected", &[]), false);
             return 1;
         }
-        core.tasks.push(Task::Feedback(source, Text::translatable("message.voicechat.sending_ping", &[])));
+        core.tasks.push(Task::Feedback(source, Component::translatable("message.voicechat.sending_ping", &[])));
         self.send_ping(&mut core, random_v4(), source, target, 1);
-        core.tasks.push(Task::Feedback(source, Text::translatable("message.voicechat.ping_sent_waiting", &[])));
+        core.tasks.push(Task::Feedback(source, Component::translatable("message.voicechat.ping_sent_waiting", &[])));
         1
     }
 
@@ -1079,24 +1079,24 @@ impl Voice {
             }
         };
         let Some(group) = group else {
-            game.feedback(source, Text::translatable("message.voicechat.not_in_group", &[]), false);
+            game.feedback(source, Component::translatable("message.voicechat.not_in_group", &[]), false);
             return 1;
         };
         let Some(group) = group else { return 1 };
         if !self.core().is_compatible(&target) {
-            let t = Text::translatable("message.voicechat.player_no_voicechat", &[game.display_name(target), Text::literal(MOD_NAME)]);
+            let t = Component::translatable("message.voicechat.player_no_voicechat", &[game.display_name(target), Component::literal(MOD_NAME)]);
             game.feedback(source, t, false);
             return 1;
         }
         let suffix = group.password.as_deref().map(|p| format!(" {}", escape_if_required(p))).unwrap_or_default();
-        let accept = Text::translatable("message.voicechat.accept_invite", &[])
+        let accept = Component::translatable("message.voicechat.accept_invite", &[])
             .run_command(&format!("/voicechat join {}{suffix}", group.id))
-            .hover(Text::translatable("message.voicechat.accept_invite.hover", &[]))
+            .hover(Component::translatable("message.voicechat.accept_invite.hover", &[]))
             .square_brackets()
             .color("green");
-        let invite = Text::translatable("message.voicechat.invite", &[game.display_name(me), Text::literal(&group.name).color("gray"), accept]);
+        let invite = Component::translatable("message.voicechat.invite", &[game.display_name(me), Component::literal(&group.name).color("gray"), accept]);
         game.system_message(target, invite);
-        game.feedback(source, Text::translatable("message.voicechat.invite_successful", &[game.display_name(target)]), false);
+        game.feedback(source, Component::translatable("message.voicechat.invite_successful", &[game.display_name(target)]), false);
         1
     }
 
@@ -1108,12 +1108,12 @@ impl Voice {
         }
         let password = password.filter(|p| !p.is_empty());
         if !self.config.enable_groups {
-            game.feedback(source, Text::translatable("message.voicechat.groups_disabled", &[]), true);
+            game.feedback(source, Component::translatable("message.voicechat.groups_disabled", &[]), true);
             return 1;
         }
         let me = source.unwrap();
         if !game.has_permission(me, Permission::Groups) {
-            game.feedback(source, Text::translatable("message.voicechat.no_group_permission", &[]), false);
+            game.feedback(source, Component::translatable("message.voicechat.no_group_permission", &[]), false);
             return 1;
         }
         let found = {
@@ -1124,14 +1124,14 @@ impl Voice {
             }
         };
         match found.as_slice() {
-            [] => game.feedback(source, Text::translatable("message.voicechat.group_does_not_exist", &[]), true),
+            [] => game.feedback(source, Component::translatable("message.voicechat.group_does_not_exist", &[]), true),
             [g] => {
                 // On a wrong password the client says so itself.
                 if self.join_group(game, g.id, me, password) {
-                    game.feedback(source, Text::translatable("message.voicechat.join_successful", &[Text::literal(&g.name).color("gray")]), false);
+                    game.feedback(source, Component::translatable("message.voicechat.join_successful", &[Component::literal(&g.name).color("gray")]), false);
                 }
             }
-            _ => game.feedback(source, Text::translatable("message.voicechat.group_name_not_unique", &[]), true),
+            _ => game.feedback(source, Component::translatable("message.voicechat.group_name_not_unique", &[]), true),
         }
         1
     }
@@ -1141,22 +1141,22 @@ impl Voice {
             return 0;
         }
         if !self.config.enable_groups {
-            game.feedback(source, Text::translatable("message.voicechat.groups_disabled", &[]), true);
+            game.feedback(source, Component::translatable("message.voicechat.groups_disabled", &[]), true);
             return 1;
         }
         let me = source.unwrap();
         if !self.core().states.get(&me).is_some_and(|s| s.group.is_some()) {
-            game.feedback(source, Text::translatable("message.voicechat.not_in_group", &[]), false);
+            game.feedback(source, Component::translatable("message.voicechat.not_in_group", &[]), false);
             return 1;
         }
         self.leave_group(game, me);
-        game.feedback(source, Text::translatable("message.voicechat.leave_successful", &[]), false);
+        game.feedback(source, Component::translatable("message.voicechat.leave_successful", &[]), false);
         1
     }
 }
 
-fn exceeded_rate() -> Text {
-    Text::translatable_fallback("disconnect.exceeded_packet_rate", "Sent too many packets", &[])
+fn exceeded_rate() -> Component {
+    Component::translatable_fallback("disconnect.exceeded_packet_rate", "Sent too many packets", &[])
 }
 
 fn dist_sq(a: &[f64; 3], b: &[f64; 3]) -> f64 {

@@ -7,7 +7,7 @@ use mod_voicechat_client::proto::{COMPATIBILITY_VERSION, InitData, ToServer, cha
 use mod_voicechat_client::voice::{MicSettings, Session};
 use voicechat_e2e::config::{ServerConfig, Translations};
 use voicechat_e2e::server::{Game, Permission, PlayerSnapshot, Source, Voice};
-use voicechat_e2e::text::Text;
+use voicechat_e2e::text::Component;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -24,8 +24,8 @@ impl Game for FakeGame {
     fn player_name(&self, p: Uuid) -> Option<String> {
         Some(format!("P{}", p.as_u128()))
     }
-    fn display_name(&self, p: Uuid) -> Text {
-        Text::literal(&format!("P{}", p.as_u128()))
+    fn display_name(&self, p: Uuid) -> Component {
+        Component::literal(&format!("P{}", p.as_u128()))
     }
     fn has_permission(&mut self, _: Uuid, _: Permission) -> bool {
         true
@@ -33,10 +33,10 @@ impl Game for FakeGame {
     fn send_payload(&mut self, p: Uuid, ch: &str, body: Vec<u8>) {
         self.sent.push((p, ch.to_owned(), body));
     }
-    fn system_message(&mut self, _: Uuid, _: Text) {}
-    fn overlay_message(&mut self, _: Uuid, _: Text) {}
-    fn kick(&mut self, _: Uuid, _: Text) {}
-    fn feedback(&mut self, _: Source, _: Text, _: bool) {}
+    fn system_message(&mut self, _: Uuid, _: Component) {}
+    fn overlay_message(&mut self, _: Uuid, _: Component) {}
+    fn kick(&mut self, _: Uuid, _: Component) {}
+    fn feedback(&mut self, _: Source, _: Component, _: bool) {}
 }
 
 fn snap(id: Uuid, x: f64) -> PlayerSnapshot {

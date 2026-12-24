@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 use voicechat_e2e::config::{ServerConfig, Translations};
 use voicechat_e2e::server::{Game, Permission, PlayerSnapshot, Source, Voice};
-use voicechat_e2e::text::Text;
+use voicechat_e2e::text::Component;
 
 #[derive(Default)]
 struct FakeGame {
@@ -24,13 +24,13 @@ struct FakeGame {
 impl Game for FakeGame {
     fn online_players(&self) -> Vec<Uuid> { self.players.clone() }
     fn player_name(&self, p: Uuid) -> Option<String> { self.players.contains(&p).then(|| format!("P{}", p.as_u128())) }
-    fn display_name(&self, p: Uuid) -> Text { Text::literal(&format!("P{}", p.as_u128())) }
+    fn display_name(&self, p: Uuid) -> Component { Component::literal(&format!("P{}", p.as_u128())) }
     fn has_permission(&mut self, _: Uuid, _: Permission) -> bool { true }
     fn send_payload(&mut self, p: Uuid, ch: &str, body: Vec<u8>) { self.sent.push((p, ch.to_owned(), body)); }
-    fn system_message(&mut self, _: Uuid, t: Text) { self.feedback.push(t.key().to_owned()); }
-    fn overlay_message(&mut self, _: Uuid, t: Text) { self.feedback.push(t.key().to_owned()); }
-    fn kick(&mut self, _: Uuid, _: Text) {}
-    fn feedback(&mut self, _: Source, t: Text, _: bool) { self.feedback.push(t.key().to_owned()); }
+    fn system_message(&mut self, _: Uuid, t: Component) { self.feedback.push(t.key().to_owned()); }
+    fn overlay_message(&mut self, _: Uuid, t: Component) { self.feedback.push(t.key().to_owned()); }
+    fn kick(&mut self, _: Uuid, _: Component) {}
+    fn feedback(&mut self, _: Source, t: Component, _: bool) { self.feedback.push(t.key().to_owned()); }
 }
 
 fn snap(id: Uuid) -> PlayerSnapshot {
@@ -104,7 +104,7 @@ impl Peer {
             tx.send(frame).unwrap();
             let mut buf = [0; 4096];
             while let Ok((n, _)) = self.socket.recv_from(&mut buf) {
-                let r = &mut Reader::new(&buf[..n]);
+                let r = &mut ByteReader::new(&buf[..n]);
                 let (_, _, body) = (r.u8().unwrap(), r.uuid().unwrap(), r.byte_array(2048).unwrap());
                 if let Ok(VoicePacket::Mic { data, .. }) = VoicePacket::decode(&self.key.decrypt(&body).unwrap()) {
                     out.push(data);
@@ -325,7 +325,7 @@ fn group_passwords_cant_be_guessed_fast() {
         ask(&v, &mut g, p, ToServer::RequestSecret { compatibility_version: 21 });
     }
     ask(&v, &mut g, a, ToServer::CreateGroup { name: "Team".into(), password: Some("right".into()), kind: GroupType::Normal });
-    let id = g.sent.iter().find_map(|(_, ch, b)| if ch == channel::JOINED_GROUP { Reader::new(&b[1..]).uuid().ok() } else { None }).unwrap();
+    let id = g.sent.iter().find_map(|(_, ch, b)| if ch == channel::JOINED_GROUP { ByteReader::new(&b[1..]).uuid().ok() } else { None }).unwrap();
     let joined = |g: &FakeGame, p: Uuid| g.sent.iter().any(|(to, ch, b)| *to == p && ch == channel::JOINED_GROUP && b[0] == 1);
     // The menu's packets and the command count together.
     for n in 0..5 {
@@ -616,7 +616,7 @@ fn a_svc_2_4_server_is_heard() {
     let mut buf = [0; 4096];
     let mut next = || {
         let (n, from) = socket.recv_from(&mut buf).unwrap();
-        let r = &mut Reader::new(&buf[..n]);
+        let r = &mut ByteReader::new(&buf[..n]);
         assert_eq!((r.u8().unwrap(), r.uuid().unwrap()), (MAGIC_BYTE, me));
         (key.decrypt_cbc(&r.byte_array(2048).unwrap()).unwrap(), from)
     };

@@ -5,7 +5,7 @@ use crate::config::{ServerConfig, Translations};
 use crate::proto::*;
 use crate::secret::Secret;
 use crate::server::{Game, Permission, PlayerSnapshot, Source, Voice};
-use crate::text::Text;
+use crate::text::Component;
 use std::net::UdpSocket;
 use std::time::Duration;
 use uuid::Uuid;
@@ -25,8 +25,8 @@ impl Game for FakeGame {
     fn player_name(&self, p: Uuid) -> Option<String> {
         self.players.contains(&p).then(|| format!("P{}", p.as_u128()))
     }
-    fn display_name(&self, p: Uuid) -> Text {
-        Text::literal(&format!("P{}", p.as_u128()))
+    fn display_name(&self, p: Uuid) -> Component {
+        Component::literal(&format!("P{}", p.as_u128()))
     }
     fn has_permission(&mut self, _: Uuid, perm: Permission) -> bool {
         perm != Permission::Admin
@@ -34,16 +34,16 @@ impl Game for FakeGame {
     fn send_payload(&mut self, p: Uuid, ch: &str, body: Vec<u8>) {
         self.sent.push((p, ch.to_owned(), body));
     }
-    fn system_message(&mut self, _: Uuid, t: Text) {
+    fn system_message(&mut self, _: Uuid, t: Component) {
         self.feedback.push(t.key().to_owned());
     }
-    fn overlay_message(&mut self, _: Uuid, t: Text) {
+    fn overlay_message(&mut self, _: Uuid, t: Component) {
         self.feedback.push(t.key().to_owned());
     }
-    fn kick(&mut self, p: Uuid, _: Text) {
+    fn kick(&mut self, p: Uuid, _: Component) {
         self.kicked.push(p);
     }
-    fn feedback(&mut self, _: Source, t: Text, _: bool) {
+    fn feedback(&mut self, _: Source, t: Component, _: bool) {
         self.feedback.push(t.key().to_owned());
     }
 }
@@ -60,7 +60,7 @@ impl Client {
         w.i32(COMPATIBILITY_VERSION);
         voice.on_payload(game, me, channel::REQUEST_SECRET, &w.0);
         let (_, _, body) = game.sent.iter().rev().find(|(p, ch, _)| *p == me && ch == channel::SECRET).expect("secret sent");
-        let r = &mut Reader::new(body);
+        let r = &mut ByteReader::new(body);
         let secret = Secret::new(r.bytes(16).unwrap().try_into().unwrap());
         let connection_id = r.uuid().unwrap();
         assert_eq!(r.i32().unwrap(), voice.port() as i32);
@@ -84,7 +84,7 @@ impl Client {
         loop {
             let mut buf = [0u8; 4096];
             let n = self.socket.recv(&mut buf).expect("packet from server");
-            let r = &mut Reader::new(&buf[..n]);
+            let r = &mut ByteReader::new(&buf[..n]);
             assert_eq!(r.u8().unwrap(), MAGIC_BYTE);
             let plain = self.secret.decrypt(&r.byte_array(MAX_VOICE_CHAT_PACKET_SIZE).unwrap()).unwrap();
             let p = VoicePacket::decode(&plain).unwrap();
@@ -119,7 +119,7 @@ fn mic_audio_reaches_nearby_player_only() {
     std::thread::sleep(Duration::from_millis(50));
     voice.tick(&mut game, vec![snap(a, 0.0), snap(b, 10.0), snap(far, 500.0)], 2);
     // The connect hand-off broadcast "connected" states.
-    assert!(game.sent.iter().any(|(_, ch, body)| ch == channel::PLAYER_STATE && PlayerState::read(&mut Reader::new(body)).is_ok_and(|s| s.uuid == a && !s.disconnected)));
+    assert!(game.sent.iter().any(|(_, ch, body)| ch == channel::PLAYER_STATE && PlayerState::read(&mut ByteReader::new(body)).is_ok_and(|s| s.uuid == a && !s.disconnected)));
 
     ca.send(&VoicePacket::Mic { data: vec![1, 2, 3], sequence_number: 7, whispering: false });
     match cb.recv() {
@@ -134,7 +134,7 @@ fn mic_audio_reaches_nearby_player_only() {
         match cfar.socket.recv(&mut buf) {
             Err(_) => break,
             Ok(n) => {
-                let r = &mut Reader::new(&buf[..n]);
+                let r = &mut ByteReader::new(&buf[..n]);
                 r.u8().unwrap();
                 let p = VoicePacket::decode(&cfar.secret.decrypt(&r.byte_array(4096).unwrap()).unwrap()).unwrap();
                 assert_eq!(p, VoicePacket::KeepAlive, "far player must not hear");
@@ -146,7 +146,7 @@ fn mic_audio_reaches_nearby_player_only() {
     let mut w = Writer::default();
     w.utf("Team", 24).bool(false).i16(2);
     voice.on_payload(&mut game, b, channel::CREATE_GROUP, &w.0);
-    let group = game.sent.iter().rev().find(|(p, ch, _)| *p == b && ch == channel::JOINED_GROUP).map(|(_, _, body)| Reader::new(&body[1..]).uuid().unwrap()).unwrap();
+    let group = game.sent.iter().rev().find(|(p, ch, _)| *p == b && ch == channel::JOINED_GROUP).map(|(_, _, body)| ByteReader::new(&body[1..]).uuid().unwrap()).unwrap();
     assert_eq!(voice.cmd_join(&mut game, Some(a), "Team", None), 1);
     ca.send(&VoicePacket::Mic { data: vec![9], sequence_number: 8, whispering: false });
     assert_eq!(cb.recv(), VoicePacket::GroupSound { channel_id: a, sender: a, data: vec![9], sequence_number: 8, category: None });
@@ -172,7 +172,7 @@ impl OldClient {
         w.i32(version);
         voice.on_payload(game, me, channel::REQUEST_SECRET, &w.0);
         let (_, _, body) = game.sent.iter().rev().find(|(p, ch, _)| *p == me && ch == channel::SECRET).expect("secret sent");
-        let r = &mut Reader::new(body);
+        let r = &mut ByteReader::new(body);
         let secret = Secret::new(r.bytes(16).unwrap().try_into().unwrap());
         // No connection id in the old secret packet.
         assert_eq!(r.i32().unwrap(), voice.port() as i32);
@@ -199,7 +199,7 @@ impl OldClient {
         loop {
             let mut buf = [0u8; 4096];
             let n = self.socket.recv(&mut buf).expect("packet from server");
-            let r = &mut Reader::new(&buf[..n]);
+            let r = &mut ByteReader::new(&buf[..n]);
             assert_eq!(r.u8().unwrap(), MAGIC_BYTE);
             let plain = crate::legacy::decrypt(self.version, &self.secret, &r.byte_array(MAX_VOICE_CHAT_PACKET_SIZE).unwrap()).expect("decrypts");
             if plain != VoicePacket::KeepAlive.encode() {
@@ -247,7 +247,7 @@ fn old_clients_join_with_backwards_compatibility() {
 
     // update_state from an old client: only `disabled`.
     voice.on_payload(&mut game, v20, crate::legacy::UPDATE_STATE, &[1]);
-    let states = game.sent.iter().rev().find(|(p, ch, _)| *p == a && ch == channel::PLAYER_STATE).map(|(_, _, b)| PlayerState::read(&mut Reader::new(b)).unwrap()).unwrap();
+    let states = game.sent.iter().rev().find(|(p, ch, _)| *p == a && ch == channel::PLAYER_STATE).map(|(_, _, b)| PlayerState::read(&mut ByteReader::new(b)).unwrap()).unwrap();
     assert_eq!((states.uuid, states.disabled, states.muted), (v20, true, false));
 
     voice.close();

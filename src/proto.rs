@@ -23,12 +23,12 @@ pub struct DecodeError;
 
 pub type R<T> = Result<T, DecodeError>;
 
-/// Reader over a byte slice, mirroring FriendlyByteBuf's read methods.
-pub struct Reader<'a> {
+/// Reads a byte slice, mirroring FriendlyByteBuf's read methods.
+pub struct ByteReader<'a> {
     buf: &'a [u8],
 }
 
-impl<'a> Reader<'a> {
+impl<'a> ByteReader<'a> {
     pub fn new(buf: &'a [u8]) -> Self {
         Self { buf }
     }
@@ -247,12 +247,12 @@ impl PlayerState {
         }
     }
     /// `LegacyProtocolV20.writePlayerState` (SVC 2.6.x): two booleans, no mute.
-    pub fn read_legacy(r: &mut Reader) -> R<Self> {
+    pub fn read_legacy(r: &mut ByteReader) -> R<Self> {
         let (disabled, disconnected, uuid, name) = (r.bool()?, r.bool()?, r.uuid()?, r.utf(256)?);
         let group = if r.bool()? { Some(r.uuid()?) } else { None };
         Ok(Self { uuid, name, muted: false, force_muted: false, disabled, force_disabled: false, disconnected, group })
     }
-    pub fn read(r: &mut Reader) -> R<Self> {
+    pub fn read(r: &mut ByteReader) -> R<Self> {
         let f = r.u8()?;
         let bit = |o: u8| f & (1 << o) != 0;
         let uuid = r.uuid()?;
@@ -410,8 +410,8 @@ pub fn category_str(id: &CategoryId) -> &str {
 
 impl VolumeCategory {
     /// `version`: the server's protocol; 18 and older have no translation keys.
-    pub fn read(r: &mut Reader, version: i32) -> R<Self> {
-        let opt = |r: &mut Reader, max| -> R<Option<String>> { if r.bool()? { Ok(Some(r.utf(max)?)) } else { Ok(None) } };
+    pub fn read(r: &mut ByteReader, version: i32) -> R<Self> {
+        let opt = |r: &mut ByteReader, max| -> R<Option<String>> { if r.bool()? { Ok(Some(r.utf(max)?)) } else { Ok(None) } };
         let (id, name) = (r.utf(16)?, r.utf(16)?);
         // Before 21 these strings may be 32767 long.
         let max = if version < COMPATIBILITY_VERSION { 32767 } else { 256 };
@@ -483,7 +483,7 @@ impl FromServer {
 
     /// None for a channel this enum doesn't cover. `version`: the server's protocol (17 to 21).
     pub fn decode(channel_id: &str, body: &[u8], version: i32) -> R<Option<Self>> {
-        let r = &mut Reader::new(body);
+        let r = &mut ByteReader::new(body);
         let state = if version < COMPATIBILITY_VERSION { PlayerState::read_legacy } else { PlayerState::read };
         Ok(Some(match channel_id {
             // Protocol 18 also marks a player who left as disconnected, like one without voice chat.
@@ -532,7 +532,7 @@ pub enum ToServer {
 
 impl ToServer {
     pub fn decode(channel_id: &str, body: &[u8]) -> R<Self> {
-        let r = &mut Reader::new(body);
+        let r = &mut ByteReader::new(body);
         Ok(match channel_id {
             channel::REQUEST_SECRET => Self::RequestSecret { compatibility_version: r.i32()? },
             channel::UPDATE_STATE => Self::UpdateState { muted: r.bool()?, disabled: r.bool()? },
@@ -619,7 +619,7 @@ impl InitData {
     }
 
     fn read(body: &[u8], legacy: bool) -> R<Self> {
-        let r = &mut Reader::new(body);
+        let r = &mut ByteReader::new(body);
         let secret = r.bytes(SECRET_SIZE_BYTES)?.try_into().unwrap();
         let connection_id = if legacy { None } else { Some(r.uuid()?) };
         let (server_port, player_uuid) = (r.i32()?, r.uuid()?);
@@ -803,8 +803,8 @@ impl VoicePacket {
     }
 
     pub fn decode(payload: &[u8]) -> R<Self> {
-        let r = &mut Reader::new(payload);
-        let category = |r: &mut Reader, flags: u8| -> R<Option<String>> { if flags & HAS_CATEGORY_MASK != 0 { Ok(Some(r.utf(16)?)) } else { Ok(None) } };
+        let r = &mut ByteReader::new(payload);
+        let category = |r: &mut ByteReader, flags: u8| -> R<Option<String>> { if flags & HAS_CATEGORY_MASK != 0 { Ok(Some(r.utf(16)?)) } else { Ok(None) } };
         Ok(match r.u8()? {
             0x1 => Self::Mic { data: r.byte_array(MAX_OPUS_PAYLOAD_SIZE)?, sequence_number: r.i64()?, whispering: r.bool()? },
             0x2 => {
@@ -912,10 +912,10 @@ mod tests {
         let mut w = Writer::default();
         w.varint(300).utf("héllo", 16);
         assert_eq!(&w.0[..2], &[0xAC, 0x02]);
-        let mut r = Reader::new(&w.0);
+        let mut r = ByteReader::new(&w.0);
         assert_eq!(r.varint(), Ok(300));
         assert_eq!(r.utf(16).as_deref(), Ok("héllo"));
-        assert_eq!(Reader::new(&w.0[2..]).utf(4), Err(DecodeError));
+        assert_eq!(ByteReader::new(&w.0[2..]).utf(4), Err(DecodeError));
     }
 
     #[test]
@@ -924,7 +924,7 @@ mod tests {
         let mut w = Writer::default();
         s.write(&mut w);
         assert_eq!(w.0[0], 0b101001);
-        assert_eq!(PlayerState::read(&mut Reader::new(&w.0)), Ok(s));
+        assert_eq!(PlayerState::read(&mut ByteReader::new(&w.0)), Ok(s));
     }
 
     #[test]

@@ -4,12 +4,12 @@
 
 # Simple Voice Chat for Horizon
 
-**Proximity voice chat for Horizon (Minecraft 26.3 in Rust), written from scratch in Rust and compatible with Simple Voice Chat 2.4 to 2.7.**
+**Proximity voice chat for Horizon (Minecraft 26.3 and 26.4.1 in Rust), written from scratch in Rust and compatible with Simple Voice Chat 2.4 to 2.7.**
 
 <img src="docs/banner.png" alt="Voice chat status icons: talking, whispering, speaker, group, muted, off, forced muted, disconnected" width="600">
 
 ![Protocol](https://img.shields.io/badge/SVC%20protocol-21-5865f2)
-![Server](https://img.shields.io/badge/server-Linux-2ea44f)
+![Server](https://img.shields.io/badge/server-Linux%20%7C%20Windows-2ea44f)
 ![Client](https://img.shields.io/badge/client-Windows-0078d4)
 ![Language](https://img.shields.io/badge/made%20with-Rust-b7410e)
 
@@ -46,7 +46,14 @@ A Rust port of [Simple Voice Chat](https://github.com/henkelmax/simple-voice-cha
 
 ## Install
 
-**Requires** the Horizon update of Dec 20, 2026 (`nightly-2026-12-20-c666da0`) or newer. On an older version the launcher leaves the mod out of the build: set the instance to the Dec 20 update in its settings (Installation, Game version), then build again.
+**Works on** these Horizon versions, Stable and Nightly, with the same two files:
+
+| Horizon version | Minecraft |
+|---|---|
+| Stable *Week of Dec 21* and Nightly *Dec 24* (`ee172b7`) | 26.4.1 |
+| Nightly *Dec 20* (`c666da0`) | 26.3 |
+
+Newer versions should work too, as long as Horizon doesn't change something the mod uses. On versions before Dec 20 the launcher leaves the mod out of the build: pick a newer one in the instance's settings (Installation, Game version), then build again.
 
 **Players:** add `voicechat_client.hmod` to your Horizon instance. The first time you join a server with voice chat, press **V** to run the setup.
 
@@ -229,7 +236,9 @@ On Windows with MSVC Rust, `build` packs the `.hmod` but cannot compile it local
 
 ### Building the server
 
-Dedicated-server SDK files exist only for Linux (`x86_64-unknown-linux-gnu-server`). On Windows, `native-build --server-output` stops with "Horizon has no game package for its system yet", so build the server on Linux or in WSL. This has been done in WSL Ubuntu 26.04 with launcher 0.2.110:
+**On Windows** (Horizon `ee172b7` or newer), run `horizon-launcher native-build --server-output <folder> --version nightly-2026-12-24-ee172b7 --trust-native-code <mod folder>`, where the mod folder holds only the server mod's own files (unpack `voicechat.hmod`). For `c666da0`, Horizon ships dedicated-server files only for Linux.
+
+**On Linux or WSL** (done in WSL Ubuntu 26.04 with launcher 0.2.110; for 26.4.1 use `nightly-2026-12-24-ee172b7` and a Minecraft 26.4.1 install instead):
 
 1. Install the Linux launcher (`horizon-launcher-linux-x86_64.tar.gz` from the `launcher@0.2.110` release). On a minimal Ubuntu it also needs `libxkbcommon-x11-0`.
 2. Install the pinned nightly with `horizon-launcher install nightly-2026-12-20-c666da0`. Then prepare it from an existing Minecraft 26.3 install: `horizon-launcher prepare --version nightly-2026-12-20-c666da0 --minecraft /mnt/c/Users/<you>/AppData/Roaming/.minecraft`.
@@ -278,7 +287,7 @@ Tested in game (2026-12-18): two Horizon clients on a WSL test server, both conn
 - **Client channels.** SVC's channels are plain plugin channels, so the client registers none. It reads `voicechat:secret` in the `client_packet` hook, and sends `minecraft:register` and its requests as vanilla `custom_payload` packets through `send_packet`. This works on Paper, Fabric and Horizon servers alike. Declaring them as Horizon payloads instead makes the game refuse the mod at load.
 - **Voice port and bind address.** These come from `server-port` and `server-ip` in `server.properties`. `horizon-server` rewrites that file from `server.toml` before every start, so it is exactly what the game binds. The mod reads it from the instance folder and falls back to the working directory.
 - **Two mods.** The client is a separate mod because a `side = "server"` mod may not listen on client hooks, and a client-only mod never blocks a join (like SVC's client, it is optional).
-- **Build pins.** `horizon-mod.toml` pins SDK `c666da0ce8` (2026-12-19) and mixins `e59da9094f` (the SDK names `4b21053b`, which launcher 0.2.110 refuses). `Cargo.lock` is pinned with `horizon-launcher native-lock`.
+- **Build pins.** `horizon-mod.toml` pins SDK `c666da0ce8` (2026-12-19) and mixins `e59da9094f` (the SDK names `4b21053b`, which launcher 0.2.110 refuses). The pin is the oldest supported build: the launcher carries the mod forward to newer ones when `cargo horizon-mod fits` passes. That check goes by names, so our own types avoid the game's (`Text`, `Reader`, `Button`, `Overlay`). `Cargo.lock` is pinned with `horizon-launcher native-lock`.
 - **No native C libraries.** Crypto uses RustCrypto (`aes-gcm`, `hmac`, `sha2`, `getrandom`), not `ring`. The prebuilt game already links `ring`'s C code, and a mod may not add a second copy of a native library. Opus and RNNoise are pure Rust for the same reason.
 
 </details>

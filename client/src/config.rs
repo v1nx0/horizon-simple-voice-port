@@ -230,7 +230,7 @@ impl ClientConfig {
         let kept: Vec<_> = self.usernames.iter().filter(|(id, _)| self.player_volumes.contains_key(id)).collect();
         let body = kept.iter().map(|(id, n)| format!("{}:{}", json_str(&id.to_string()), json_str(n))).collect::<Vec<_>>().join(",");
         if let Err(e) = std::fs::write(self.path.with_file_name("username-cache.json"), format!("{{{body}}}")) {
-            log::warn!("Failed to save username cache: {e}");
+            log::warn!(logger: crate::horizon::OWN_LOG, "Failed to save username cache: {e}");
         }
     }
 

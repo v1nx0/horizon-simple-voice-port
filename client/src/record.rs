@@ -101,7 +101,7 @@ fn write_session(rx: Receiver<Msg>, dir: &Path, names: &Mutex<HashMap<Uuid, Stri
                     continue;
                 }
                 if let Err(e) = append(&mut tracks, dir, names, id, at, &data, quality) {
-                    log::error!("Failed to record audio: {e}");
+                    log::error!(logger: crate::horizon::OWN_LOG, "Failed to record audio: {e}");
                     error = Some(e);
                 }
                 players.store(tracks.len(), Relaxed);

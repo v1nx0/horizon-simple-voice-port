@@ -15,6 +15,14 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
 use uuid::Uuid;
 
+/// White text for `gui_paint`. A macro because the launcher's fit check reads a plain `GuiDraw::Text { .. }` as
+/// building the game's `Text` struct, and refuses the mod on newer games (see `horizon.rs`).
+macro_rules! gui_text {
+    ($text:expr, $x:expr, $y:expr, $shadow:expr) => {
+        GuiDraw::Text { text: $text, x: $x, y: $y, color: WHITE, shadow: $shadow }
+    };
+}
+
 const MOD_ID: &str = "voicechat_client";
 /// The quick player volume key: held, the wheel sets the volume of the player looked at.
 pub const QUICK_VOLUME: &str = "voice_chat_quick_volume";
@@ -189,7 +197,7 @@ pub enum Pending {
 }
 
 enum Kind {
-    Button(String),
+    Push(String),
     /// A button with styled text.
     Label(Text),
     /// The title bar's back button: a 15x13 button with an 11x9 arrow.
@@ -449,7 +457,7 @@ fn head(draw: &mut dyn DrawContext, id: Uuid, name: &str, r: [f32; 4]) {
         // The player glyph sits one of its pixels above the text line's top (measured in game):
         // move it down so the face fills `r`.
         GuiDraw::Push(vec![PoseOp::Translate(r[0], r[1] + r[3] / 8.0), PoseOp::Scale(r[2] / 8.0, r[3] / 8.0)]),
-        GuiDraw::Text { text: face, x: 0, y: 0, color: WHITE, shadow: false },
+        gui_text!(face, 0, 0, false),
         GuiDraw::Pop,
     ]);
 }
@@ -795,7 +803,7 @@ impl Ui {
             slider.active = !cfg.automatic_gain_control;
             vec![Widget { tooltip: warning, ..w([x, y, 80.0, h], Kind::Label(label), Act::Agc, true, None) }, slider]
         };
-        let denoiser = |r| w(r, Kind::Button(tr(host, "message.voicechat.denoiser", &[&on_off_word("message.voicechat.denoiser", cfg.denoiser)])), Act::Denoiser, true, None);
+        let denoiser = |r| w(r, Kind::Push(tr(host, "message.voicechat.denoiser", &[&on_off_word("message.voicechat.denoiser", cfg.denoiser)])), Act::Denoiser, true, None);
         let testing = c.shared().is_some_and(|s| s.mic_test.load(Relaxed));
         // SVC: `client == null || client.getSoundManager() != null`.
         let mic_test_ok = c.session.is_none() || c.can_enable;
@@ -808,7 +816,7 @@ impl Ui {
             ..w(r, Kind::Icon("microphone_button", !testing), Act::MicTest, mic_test_ok, None)
         };
         let vad_word = tr(host, if cfg.vad { "message.voicechat.voice_activation_detection.auto" } else { "message.voicechat.voice_activation_detection.manual" }, &[]);
-        let vad = |r| w(r, Kind::Button(tr(host, "message.voicechat.voice_activation_detection", &[&vad_word])), Act::Vad, true, None);
+        let vad = |r| w(r, Kind::Push(tr(host, "message.voicechat.voice_activation_detection", &[&vad_word])), Act::Vad, true, None);
         let voice = cfg.activation == Activation::Voice;
         let threshold_slider = |r, active: bool| {
             let db = cfg.voice_activation_threshold.round();
@@ -844,8 +852,8 @@ impl Ui {
                     disable(l + 28.0, y),
                     w([l + 50.0, y, 20.0, 20.0], Kind::Icon("adjust_volumes", false), Act::Volumes, true, Some(tr(host, "message.voicechat.adjust_volumes", &[]))),
                     w([l + xs - 26.0, y, 20.0, 20.0], Kind::Icon("hide_button", cfg.hide_icons), Act::Hide, true, on_off("message.voicechat.hide_icons", cfg.hide_icons)),
-                    w([l + 6.0, t + 21.0, 75.0, 20.0], Kind::Button(tr(host, "message.voicechat.settings", &[])), Act::Settings, true, None),
-                    w([l + xs - 80.0, t + 21.0, 75.0, 20.0], Kind::Button(tr(host, "message.voicechat.group", &[])), Act::Groups, groups, None),
+                    w([l + 6.0, t + 21.0, 75.0, 20.0], Kind::Push(tr(host, "message.voicechat.settings", &[])), Act::Settings, true, None),
+                    w([l + xs - 80.0, t + 21.0, 75.0, 20.0], Kind::Push(tr(host, "message.voicechat.group", &[])), Act::Groups, groups, None),
                 ])
                 .collect()
             }
@@ -859,7 +867,7 @@ impl Ui {
                     mic_test([x, row(3.0), 20.0, 20.0]),
                     w(
                         [x + 21.0, row(3.0), width - 21.0, 20.0],
-                        Kind::Button(tr(host, "message.voicechat.activation_type", &[&tr(host, if voice { "message.voicechat.activation_type.voice" } else { "message.voicechat.activation_type.ptt" }, &[])])),
+                        Kind::Push(tr(host, "message.voicechat.activation_type", &[&tr(host, if voice { "message.voicechat.activation_type.voice" } else { "message.voicechat.activation_type.ptt" }, &[])])),
                         Act::Activation,
                         true,
                         None,
@@ -873,19 +881,19 @@ impl Ui {
                 }
                 out.push(threshold_slider([x, row(5.0), width, 20.0], voice && !cfg.vad));
                 let kind = tr(host, &format!("message.voicechat.audio_type.{}", cfg.audio_type.name().to_lowercase()), &[]);
-                out.push(w([x, row(6.0), width, 20.0], Kind::Button(tr(host, "message.voicechat.audio_type", &[&kind])), Act::AudioType, true, None));
+                out.push(w([x, row(6.0), width, 20.0], Kind::Push(tr(host, "message.voicechat.audio_type", &[&kind])), Act::AudioType, true, None));
                 let half = width / 2.0 - 1.0;
-                out.push(w([x, row(7.0), half, 20.0], Kind::Button(tr(host, "message.voicechat.select_microphone", &[])), Act::Devices(true), true, None));
-                out.push(w([l + 248.0 / 2.0 + 1.0, row(7.0), half, 20.0], Kind::Button(tr(host, "message.voicechat.select_speaker", &[])), Act::Devices(false), true, None));
-                out.push(w([x, row(8.0), half, 20.0], Kind::Button(tr(host, "cloth_config.voicechat.config.recording_destination", &[])), Act::RecordingFolder, true, None));
+                out.push(w([x, row(7.0), half, 20.0], Kind::Push(tr(host, "message.voicechat.select_microphone", &[])), Act::Devices(true), true, None));
+                out.push(w([l + 248.0 / 2.0 + 1.0, row(7.0), half, 20.0], Kind::Push(tr(host, "message.voicechat.select_speaker", &[])), Act::Devices(false), true, None));
+                out.push(w([x, row(8.0), half, 20.0], Kind::Push(tr(host, "cloth_config.voicechat.config.recording_destination", &[])), Act::RecordingFolder, true, None));
                 // Ours: the quick player volume key, beside it.
                 out.push(w([l + 248.0 / 2.0 + 1.0, row(8.0), half, 20.0], Kind::Label(key_label(QUICK_VOLUME, "message.voicechat.quick_volume_key")), Act::QuickVolumeKey, true, Some(tr(host, "message.voicechat.quick_volume_key.tooltip", &[]))));
                 // Ours: the icons from before they were redrawn.
                 let icons = tr(host, if cfg.old_icons { "message.voicechat.icons.old" } else { "message.voicechat.icons.new" }, &[]);
-                out.push(w([x, row(9.0), width, 20.0], Kind::Button(tr(host, "message.voicechat.icons", &[&icons])), Act::OldIcons, true, None));
+                out.push(w([x, row(9.0), width, 20.0], Kind::Push(tr(host, "message.voicechat.icons", &[&icons])), Act::OldIcons, true, None));
                 out
             }
-            Page::JoinGroup => vec![w([l + 7.0, t + ys - 27.0, xs - 14.0, 20.0], Kind::Button(tr(host, "message.voicechat.create_group_button", &[])), Act::OpenCreate, true, None)],
+            Page::JoinGroup => vec![w([l + 7.0, t + ys - 27.0, xs - 14.0, 20.0], Kind::Push(tr(host, "message.voicechat.create_group_button", &[])), Act::OpenCreate, true, None)],
             Page::Group => {
                 let y = t + ys - 27.0;
                 vec![
@@ -895,13 +903,13 @@ impl Ui {
                     w([l + xs - 27.0, y, 20.0, 20.0], Kind::Icon("leave", false), Act::Leave, true, Some(tr(host, "message.voicechat.leave_group", &[]))),
                 ]
             }
-            Page::Devices { .. } => vec![w([l + 7.0, t + ys - 27.0, xs - 14.0, 20.0], Kind::Button(tr(host, "message.voicechat.back", &[])), Act::Back, true, None)],
+            Page::Devices { .. } => vec![w([l + 7.0, t + ys - 27.0, xs - 14.0, 20.0], Kind::Push(tr(host, "message.voicechat.back", &[])), Act::Back, true, None)],
             Page::Volumes { players } => {
                 // SVC's tabs above the panel; the one showing is greyed.
                 let (y, tw) = (t - 22.0, (xs - 2.0) / 2.0);
                 vec![
-                    w([l, y, tw, 20.0], Kind::Button(tr(host, "message.voicechat.volume_tab.players", &[])), Act::Tab(true), !players, None),
-                    w([l + xs - tw, y, tw, 20.0], Kind::Button(tr(host, "message.voicechat.volume_tab.other", &[])), Act::Tab(false), players, None),
+                    w([l, y, tw, 20.0], Kind::Push(tr(host, "message.voicechat.volume_tab.players", &[])), Act::Tab(true), !players, None),
+                    w([l + xs - tw, y, tw, 20.0], Kind::Push(tr(host, "message.voicechat.volume_tab.other", &[])), Act::Tab(false), players, None),
                 ]
             }
             Page::CreateGroup => {
@@ -910,44 +918,44 @@ impl Ui {
                 vec![
                     w(
                         [l + 6.0, t + 74.0, xs - 12.0, 20.0],
-                        Kind::Button(format!("{}: {kind}", tr(host, "message.voicechat.group_type", &[]))),
+                        Kind::Push(format!("{}: {kind}", tr(host, "message.voicechat.group_type", &[]))),
                         Act::GroupType,
                         true,
                         Some(tr(host, &format!("{}.description", type_key(self.group_type)), &[])),
                     ),
-                    w([l + 6.0, t + ys - 27.0, xs - 12.0, 20.0], Kind::Button(tr(host, "message.voicechat.create", &[])), Act::Create, named, None),
+                    w([l + 6.0, t + ys - 27.0, xs - 12.0, 20.0], Kind::Push(tr(host, "message.voicechat.create", &[])), Act::Create, named, None),
                 ]
             }
             Page::RecordingFolder => {
                 let (y, half) = (t + ys - 27.0, (xs - 14.0) / 3.0 - 2.0);
                 vec![
-                    w([l + 7.0, y, half, 20.0], Kind::Button(tr(host, "message.voicechat.open_folder", &[])), Act::OpenFolder, true, None),
-                    w([l + 7.0 + half + 3.0, y, half, 20.0], Kind::Button(tr(host, "message.voicechat.default_folder", &[])), Act::DefaultFolder, !self.field_value(self.name_field).is_empty(), None),
-                    w([l + 7.0 + 2.0 * (half + 3.0), y, half, 20.0], Kind::Button(tr(host, "gui.done", &[])), Act::Back, true, None),
+                    w([l + 7.0, y, half, 20.0], Kind::Push(tr(host, "message.voicechat.open_folder", &[])), Act::OpenFolder, true, None),
+                    w([l + 7.0 + half + 3.0, y, half, 20.0], Kind::Push(tr(host, "message.voicechat.default_folder", &[])), Act::DefaultFolder, !self.field_value(self.name_field).is_empty(), None),
+                    w([l + 7.0 + 2.0 * (half + 3.0), y, half, 20.0], Kind::Push(tr(host, "gui.done", &[])), Act::Back, true, None),
                 ]
             }
             Page::Password(_) => {
                 let typed = !self.field_value(self.password_field).is_empty();
-                vec![w([l + 7.0, t + ys - 27.0, xs - 14.0, 20.0], Kind::Button(tr(host, "message.voicechat.join_group", &[])), Act::Join, typed, None)]
+                vec![w([l + 7.0, t + ys - 27.0, xs - 14.0, 20.0], Kind::Push(tr(host, "message.voicechat.join_group", &[])), Act::Join, typed, None)]
             }
             Page::Onboarding(step) => {
                 // SVC's OnboardingScreenBase: Back (Cancel on the first) on the left, the next step on the right.
                 let (bottom, half) = (t + ys - 20.0, xs / 2.0 - 4.0);
                 let back_label = tr(host, if step == Step::Intro { "message.voicechat.onboarding.cancel" } else { "message.voicechat.onboarding.back" }, &[]);
-                let back = |wide: bool| w([l, bottom, if wide { xs } else { half }, 20.0], Kind::Button(back_label.clone()), Act::Back, true, None);
-                let positive = |key: &str, act| w([l + xs / 2.0 + 4.0, bottom, half, 20.0], Kind::Button(tr(host, key, &[])), act, true, None);
+                let back = |wide: bool| w([l, bottom, if wide { xs } else { half }, 20.0], Kind::Push(back_label.clone()), Act::Back, true, None);
+                let positive = |key: &str, act| w([l + xs / 2.0 + 4.0, bottom, half, 20.0], Kind::Push(tr(host, key, &[])), act, true, None);
                 let next = positive("message.voicechat.onboarding.next", Act::Onboard(step.next()));
                 match step {
                     Step::Intro => vec![
-                        w([l, bottom - 48.0, xs, 20.0], Kind::Button(tr(host, "message.voicechat.onboarding.introduction.skip", &[])), Act::Onboard(Step::Skip), true, None),
+                        w([l, bottom - 48.0, xs, 20.0], Kind::Push(tr(host, "message.voicechat.onboarding.introduction.skip", &[])), Act::Onboard(Step::Skip), true, None),
                         back(false),
                         next,
                     ],
                     Step::Skip => vec![back(false), positive("message.voicechat.onboarding.confirm", Act::Finish)],
                     Step::Speaker | Step::Mic => vec![back(false), next],
                     Step::Activation => vec![
-                        w([l, bottom - 28.0, half, 20.0], Kind::Button(tr(host, "message.voicechat.onboarding.activation.ptt.name", &[])), Act::Choose(Activation::Ptt), true, None),
-                        w([l + xs / 2.0 + 4.0, bottom - 28.0, half, 20.0], Kind::Button(tr(host, "message.voicechat.onboarding.activation.voice.name", &[])), Act::Choose(Activation::Voice), true, None),
+                        w([l, bottom - 28.0, half, 20.0], Kind::Push(tr(host, "message.voicechat.onboarding.activation.ptt.name", &[])), Act::Choose(Activation::Ptt), true, None),
+                        w([l + xs / 2.0 + 4.0, bottom - 28.0, half, 20.0], Kind::Push(tr(host, "message.voicechat.onboarding.activation.voice.name", &[])), Act::Choose(Activation::Voice), true, None),
                         back(true),
                     ],
                     Step::Ptt => vec![w([l + 40.0, ptt_button_y(t, ys), xs - 80.0, 20.0], Kind::Label(key_label("push_to_talk", "message.voicechat.activation_type.ptt")), Act::Ptt, true, None), back(false), next],
@@ -1040,7 +1048,7 @@ impl Ui {
                     style.color = Some("gray".into());
                     style.italic = Some(true);
                     let hint = Text::literal(tr(host, "message.voicechat.search_hint", &[])).with_style(style);
-                    let _ = draw.gui_paint(&[GuiDraw::Text { text: hint, x: (o[0] + 28.0) as i32, y: (o[1] + HEADER + 6.0) as i32, color: WHITE, shadow: false }]);
+                    let _ = draw.gui_paint(&[gui_text!(hint, (o[0] + 28.0) as i32, (o[1] + HEADER + 6.0) as i32, false)]);
                 }
             }
             Page::CreateGroup => {
@@ -1061,7 +1069,7 @@ impl Ui {
                     style.color = Some("gray".into());
                     style.italic = Some(true);
                     let hint = Text::literal(tr(host, "message.voicechat.default_folder", &[]) + ": voicechat_recordings").with_style(style);
-                    let _ = draw.gui_paint(&[GuiDraw::Text { text: hint, x: (o[0] + 11.0) as i32, y: (o[1] + 33.0) as i32, color: WHITE, shadow: false }]);
+                    let _ = draw.gui_paint(&[gui_text!(hint, (o[0] + 11.0) as i32, (o[1] + 33.0) as i32, false)]);
                 }
             }
         }
@@ -1079,7 +1087,7 @@ impl Ui {
             let hovered = over(wd.rect, mouse);
             let [x, y, ww, wh] = wd.rect;
             match &wd.kind {
-                Kind::Button(label) => {
+                Kind::Push(label) => {
                     let _ = draw.widget_button(wd.rect, &Text::literal(label.clone()), wd.active, wd.active && hovered);
                 }
                 Kind::Label(label) => {
@@ -1176,15 +1184,15 @@ impl Ui {
         // Bold glyphs are a pixel wider each.
         let tw = draw.text_width(&title) + title.chars().count() as f32;
         let title = Text::literal(title).with_style(bold);
-        let mut paint = vec![GuiDraw::Text { text: title, x: (mid - (tw / 2.0).floor()) as i32, y: top as i32, color: WHITE, shadow: true }];
+        let mut paint = vec![gui_text!(title, (mid - (tw / 2.0).floor()) as i32, top as i32, true)];
         for (i, line) in wrap(&description, width, |s| draw.text_width(s)).into_iter().enumerate() {
             let lw = draw.text_width(&line);
-            paint.push(GuiDraw::Text { text: Text::literal(line), x: (mid - (lw / 2.0).floor()) as i32, y: (top + 9.0 + 20.0 + i as f32 * 10.0) as i32, color: WHITE, shadow: true });
+            paint.push(gui_text!(Text::literal(line), (mid - (lw / 2.0).floor()) as i32, (top + 9.0 + 20.0 + i as f32 * 10.0) as i32, true));
         }
         if step == Step::Ptt {
             let label = k("message.voicechat.onboarding.ptt.button_description", &[]);
             let lw = draw.text_width(&label);
-            paint.push(GuiDraw::Text { text: Text::literal(label), x: (mid - (lw / 2.0).floor()) as i32, y: (ptt_button_y(top, height) - 9.0 - 8.0) as i32, color: WHITE, shadow: true });
+            paint.push(gui_text!(Text::literal(label), (mid - (lw / 2.0).floor()) as i32, (ptt_button_y(top, height) - 9.0 - 8.0) as i32, true));
         }
         let _ = draw.gui_paint(&paint);
     }

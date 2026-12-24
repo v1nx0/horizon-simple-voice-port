@@ -331,7 +331,7 @@ impl Handle {
         let mut w = Writer::default();
         w.u8(MAGIC_BYTE).uuid(&self.init.connection_id).byte_array(&if self.init.cbc { self.secret.encrypt_cbc(plain) } else { self.secret.encrypt(plain) });
         if let Err(e) = self.socket.send(&w.0) {
-            log::debug!("Voice packet not sent: {e}");
+            log::debug!(logger: crate::horizon::OWN_LOG, "Voice packet not sent: {e}");
         }
     }
 
@@ -357,7 +357,7 @@ impl Handle {
                 }
             }
             let Ok(n) = self.socket.recv(&mut buf) else { continue };
-            let r = &mut Reader::new(&buf[..n]);
+            let r = &mut ByteReader::new(&buf[..n]);
             if r.u8() != Ok(MAGIC_BYTE) {
                 continue;
             }
@@ -366,13 +366,13 @@ impl Handle {
             };
             match packet {
                 VoicePacket::AuthenticateAck { nonce: n } if nonce.is_none() => {
-                    log::info!("Voice server accepted authentication");
+                    log::info!(logger: crate::horizon::OWN_LOG, "Voice server accepted authentication");
                     nonce = Some(n);
                     sh.authenticated.store(true, Relaxed);
                     last_try = None;
                 }
                 VoicePacket::ConnectionCheckAck if nonce.is_some() && !sh.connected.load(Relaxed) => {
-                    log::info!("Voice connection established");
+                    log::info!(logger: crate::horizon::OWN_LOG, "Voice connection established");
                     sh.last_keep_alive.store(sh.now(), Relaxed);
                     sh.connected.store(true, Relaxed);
                 }
@@ -432,7 +432,7 @@ impl Handle {
                     mixer.push(channel, &pcm[..n.min(FRAME)]);
                     self.record(&mixer, channel, &pcm[..n.min(FRAME)]);
                 }
-                Err(e) => log::debug!("Undecodable voice packet {seq}: {e:?}"),
+                Err(e) => log::debug!(logger: crate::horizon::OWN_LOG, "Undecodable voice packet {seq}: {e:?}"),
             }
         }
         if end {
@@ -453,7 +453,7 @@ impl Handle {
         let sh = &self.shared;
         let new_encoder = || OpusEncoder::new(RATE as i32, 1, application(self.init.codec));
         let Ok(mut encoder) = new_encoder() else {
-            log::error!("Opus encoder unavailable");
+            log::error!(logger: crate::horizon::OWN_LOG, "Opus encoder unavailable");
             return;
         };
         let mut out = vec![0u8; (self.init.mtu_size.max(64) as usize).min(MAX_OPUS_PAYLOAD_SIZE)];
@@ -520,7 +520,7 @@ impl Handle {
             match encoder.encode(&frame, FRAME, &mut out) {
                 Ok(n) => {
                     if !sending {
-                        log::info!("Sending voice{}", if whisper { " (whisper)" } else { "" });
+                        log::info!(logger: crate::horizon::OWN_LOG, "Sending voice{}", if whisper { " (whisper)" } else { "" });
                     }
                     self.send(&VoicePacket::Mic { data: out[..n].to_vec(), sequence_number: seq, whispering: whisper });
                     if let Some(r) = sh.recorder.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -530,7 +530,7 @@ impl Handle {
                     sending = true;
                     sh.talking.store(true, Relaxed);
                 }
-                Err(e) => log::warn!("Opus encoding failed: {e:?}"),
+                Err(e) => log::warn!(logger: crate::horizon::OWN_LOG, "Opus encoding failed: {e:?}"),
             }
         }
         sh.talking.store(false, Relaxed);

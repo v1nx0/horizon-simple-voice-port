@@ -162,7 +162,7 @@ impl Mixer {
 /// still listed (its sound format changed, say), so it must be opened again. Elsewhere only a
 /// lost device does; other errors pass.
 fn stream_failed(what: &str, e: &cpal::StreamError, broken: &AtomicBool) {
-    log::warn!("{what} error: {e}");
+    log::warn!(logger: crate::horizon::OWN_LOG, "{what} error: {e}");
     if cfg!(windows) || matches!(e, cpal::StreamError::DeviceNotAvailable) {
         broken.store(true, Relaxed);
     }
@@ -201,7 +201,7 @@ impl Audio {
                 let open_mic = || {
                     open_input(&host, &mic_name, mic.clone()?, broken[0].clone())
                         .map_err(|e| {
-                            log::warn!("Microphone unavailable: {e}");
+                            log::warn!(logger: crate::horizon::OWN_LOG, "Microphone unavailable: {e}");
                             report("message.voicechat.microphone_unavailable", e.to_string());
                         })
                         .ok()
@@ -209,7 +209,7 @@ impl Audio {
                 let open_speaker = || {
                     open_output(&host, &speaker_name, mixer.clone(), broken[1].clone())
                         .map_err(|e| {
-                            log::warn!("Speaker unavailable: {e}");
+                            log::warn!(logger: crate::horizon::OWN_LOG, "Speaker unavailable: {e}");
                             report("message.voicechat.speaker_unavailable", e.to_string());
                         })
                         .ok()
@@ -233,7 +233,7 @@ impl Audio {
                         if !change {
                             continue;
                         }
-                        log::info!("{} changed or failed; reopening", if is_input { "Microphone" } else { "Speaker" });
+                        log::info!(logger: crate::horizon::OWN_LOG, "{} changed or failed; reopening", if is_input { "Microphone" } else { "Speaker" });
                         if is_input {
                             drop(input.take()); // close the old stream before opening another
                             input = open_mic();
@@ -358,7 +358,7 @@ fn open_input(host: &cpal::Host, name: &str, mic: SyncSender<Vec<f32>>, broken: 
     .map_err(|e| e.to_string())?;
     stream.play().map_err(|e| e.to_string())?;
     let name = device.name().unwrap_or_default();
-    log::info!("Microphone: {name} ({rate} Hz, {channels} ch)");
+    log::info!(logger: crate::horizon::OWN_LOG, "Microphone: {name} ({rate} Hz, {channels} ch)");
     Ok((stream, name))
 }
 
@@ -399,7 +399,7 @@ fn open_output(host: &cpal::Host, name: &str, mixer: Arc<Mutex<Mixer>>, broken: 
     .map_err(|e| e.to_string())?;
     stream.play().map_err(|e| e.to_string())?;
     let name = device.name().unwrap_or_default();
-    log::info!("Speaker: {name} ({rate} Hz, {channels} ch)");
+    log::info!(logger: crate::horizon::OWN_LOG, "Speaker: {name} ({rate} Hz, {channels} ch)");
     Ok((stream, name))
 }
 

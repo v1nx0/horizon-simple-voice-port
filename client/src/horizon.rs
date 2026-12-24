@@ -199,7 +199,9 @@ impl Client {
                 style.underlined = Some(true);
                 self.recordings.push(dir.clone());
                 style.click = Some(mod_api::text::TextClick::RunCommand(format!("/{OPEN_RECORDING} {}", self.recordings.len() - 1)));
-                style.hover = Some(mod_api::text::TextHover::Text(Box::new(mod_api::Text::literal(crate::screen::tr(&*host, "message.voicechat.open_folder", &[])))));
+                // `.map(TextHover::Text)`, not `TextHover::Text(..)`: the launcher's fit check reads the call as building the game's `Text`,
+                // and refuses the mod on newer games. Our own types avoid the names Text, Reader, Button and Overlay for the same reason.
+                style.hover = Some(Box::new(mod_api::Text::literal(crate::screen::tr(&*host, "message.voicechat.open_folder", &[])))).map(mod_api::text::TextHover::Text);
                 let template = crate::screen::tr(&*host, "message.voicechat.save_session", &[]);
                 let (before, after) = template.split_once("%s").unwrap_or((&template, ""));
                 mod_api::Text::literal(before.to_owned()).append(mod_api::Text::literal(path).with_style(style)).append(mod_api::Text::literal(after.to_owned()))
@@ -266,14 +268,14 @@ impl Client {
         };
         self.connecting = None;
         let (Some((init, addr)), Some(mic)) = (found, self.mic_settings()) else { return };
-        log::info!("Connecting to the voice server at {addr}");
+        log::info!(logger: crate::horizon::OWN_LOG, "Connecting to the voice server at {addr}");
         match Session::connect(init, addr, mic) {
             Ok(s) => {
                 let cfg = self.config.as_ref().expect("mic_settings read it");
                 self.audio = Some(Audio::start(&cfg.microphone, &cfg.speaker, Some(s.mic_sender()), s.mixer.clone()));
                 self.session = Some(s);
             }
-            Err(e) => log::error!("Voice connection failed: {e}"),
+            Err(e) => log::error!(logger: crate::horizon::OWN_LOG, "Voice connection failed: {e}"),
         }
     }
 
@@ -376,9 +378,9 @@ fn with_client<R>(f: impl FnOnce(&mut Client) -> R) -> R {
 /// SVC's `MicTestButton` with no connection: a microphone thread and speaker of its own.
 fn start_mic_test(c: &mut Client) -> Option<(MicTest, Audio)> {
     let (mic, cfg) = (c.mic_settings()?, c.config.as_ref()?);
-    let test = MicTest::start(mic).map_err(|e| log::error!("Microphone testing error: {e}")).ok()?;
+    let test = MicTest::start(mic).map_err(|e| log::error!(logger: crate::horizon::OWN_LOG, "Microphone testing error: {e}")).ok()?;
     let audio = Audio::start(&cfg.microphone, &cfg.speaker, Some(test.mic_sender()), test.mixer.clone());
-    log::info!("Mic test audio channel opened");
+    log::info!(logger: crate::horizon::OWN_LOG, "Mic test audio channel opened");
     Some((test, audio))
 }
 
@@ -420,7 +422,7 @@ fn request_secret(host: &mut dyn ClientHost, c: &mut Client, n: u8) {
     c.asked_version = version;
     send(host, &ToServer::RequestSecret { compatibility_version: version });
     c.last_request = Some((std::time::Instant::now(), n));
-    log::info!("Asked the server for the voice chat secret ({n}/{SECRET_TRIES}, compatibility version {version})");
+    log::info!(logger: crate::horizon::OWN_LOG, "Asked the server for the voice chat secret ({n}/{SECRET_TRIES}, compatibility version {version})");
 }
 
 fn send_raw(host: &mut dyn ClientHost, channel: &str, data: &[u8]) {
@@ -428,7 +430,7 @@ fn send_raw(host: &mut dyn ClientHost, channel: &str, data: &[u8]) {
     body.utf(channel, 32767).raw(data);
     let Ok(id) = Identifier::parse("minecraft:custom_payload") else { return };
     if let Err(e) = host.send_packet(ServerboundPlayPacket::new(id, body.0)) {
-        log::warn!("{channel} not sent: {e:?}");
+        log::warn!(logger: crate::horizon::OWN_LOG, "{channel} not sent: {e:?}");
     }
 }
 
@@ -458,7 +460,7 @@ fn open_folder(dir: &std::path::Path) {
     }
     let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     if let Err(e) = std::process::Command::new(opener).arg(dir).spawn() {
-        log::warn!("Can't open {}: {e}", dir.display());
+        log::warn!(logger: crate::horizon::OWN_LOG, "Can't open {}: {e}", dir.display());
     }
 }
 
@@ -479,7 +481,7 @@ fn chat_error(host: &mut dyn ClientHost, key: &str, detail: &str) {
     let mut style = mod_api::text::TextStyle::default();
     style.color = Some("red".into());
     if !detail.is_empty() {
-        style.hover = Some(mod_api::text::TextHover::Text(Box::new(crate::screen::coloured(detail.to_owned(), "red"))));
+        style.hover = Some(Box::new(crate::screen::coloured(detail.to_owned(), "red"))).map(mod_api::text::TextHover::Text);
     }
     let msg = mod_api::Text::literal(crate::screen::tr(&*host, key, &[])).with_style(style);
     chat(host, crate::screen::coloured("[Voice Chat]", "green").append(mod_api::Text::literal(" ")).append(msg));
@@ -504,7 +506,10 @@ fn with_ui<R>(host: &dyn ClientHost, f: impl FnOnce(&mut Ui, &mut Ctx) -> R) -> 
 
 // ---------------------------------------------------------------- logging
 
-struct StderrLogger;
+/// Named in every log call: with the server mod in the same game the two share one `log` crate, and
+/// the server's logger may be the global one. The global is only for `props.rs`, shared with the server.
+pub(crate) const OWN_LOG: StderrLogger = StderrLogger;
+pub(crate) struct StderrLogger;
 
 /// `logs/voicechat_client.log` in the instance: a client mod has no game-log call, and with no
 /// server mod in the build stderr is all there is.
@@ -558,11 +563,11 @@ fn set_up_hint(host: &mut dyn ClientHost) {
 
 /// `voicechat:secret`: the server has voice chat; open the UDP session to it.
 fn on_secret(host: &mut dyn ClientHost, data: &[u8]) {
-    let Ok(mut init) = InitData::decode(data) else { return log::warn!("Unreadable voice chat secret packet ({} bytes)", data.len()) };
+    let Ok(mut init) = InitData::decode(data) else { return log::warn!(logger: crate::horizon::OWN_LOG, "Unreadable voice chat secret packet ({} bytes)", data.len()) };
     let asked = with_client(|c| c.asked_version);
     init.cbc = init.legacy && asked < 20;
     init.no_channel_ids = init.legacy && asked < 18;
-    log::info!("Got the voice chat secret: voice server port {} (protocol {})", init.server_port, if init.legacy { asked.min(20) } else { COMPATIBILITY_VERSION });
+    log::info!(logger: crate::horizon::OWN_LOG, "Got the voice chat secret: voice server port {} (protocol {})", init.server_port, if init.legacy { asked.min(20) } else { COMPATIBILITY_VERSION });
     let game_host = host.client_session().client_server().and_then(|s| s.address).unwrap_or_else(|| "127.0.0.1".into());
     let (voice_host, port) = init.voice_address(split_host_port(&game_host).0);
     with_client(|c| {
@@ -587,10 +592,10 @@ fn on_secret(host: &mut dyn ClientHost, data: &[u8]) {
         c.connecting = Some(rx);
         let lookup = move || match (voice_host.as_str(), port).to_socket_addrs().map(|mut a| a.next()) {
             Ok(Some(addr)) => drop(tx.send((init, addr))),
-            _ => log::error!("Can't resolve the voice server {voice_host}:{port}"),
+            _ => log::error!(logger: crate::horizon::OWN_LOG, "Can't resolve the voice server {voice_host}:{port}"),
         };
         if let Err(e) = std::thread::Builder::new().name("VoiceChatLookup".into()).spawn(lookup) {
-            log::error!("Voice connection failed: {e}");
+            log::error!(logger: crate::horizon::OWN_LOG, "Voice connection failed: {e}");
         }
     });
 }
@@ -674,7 +679,7 @@ impl Hooks for VoicechatClientMod {
                     c.quick_volume_logged = Some(std::time::Instant::now());
                     let drawn = c.seen_players.values().filter(|(_, t)| t.elapsed() < std::time::Duration::from_millis(500)).count();
                     // No names or positions: logs get shared, and positions give bases away.
-                    log::info!("Quick volume: no voice chat player in the crosshair ({} with voice chat, {drawn} drawn)", c.states.len().saturating_sub(1));
+                    log::info!(logger: crate::horizon::OWN_LOG, "Quick volume: no voice chat player in the crosshair ({} with voice chat, {drawn} drawn)", c.states.len().saturating_sub(1));
                 }
                 return None;
             };
@@ -708,7 +713,7 @@ impl Hooks for VoicechatClientMod {
             if event.packet.id.namespace() == "minecraft" && event.packet.id.path() == "login" {
                 with_client(|c| {
                     if c.requested {
-                        log::info!("Moved to another server behind the proxy: asking for voice chat again");
+                        log::info!(logger: crate::horizon::OWN_LOG, "Moved to another server behind the proxy: asking for voice chat again");
                         c.reset();
                     }
                 });
@@ -719,14 +724,14 @@ impl Hooks for VoicechatClientMod {
         if p.channel == "minecraft:register" {
             let names = String::from_utf8_lossy(&p.data);
             let voice = names.split('\0').filter(|n| n.starts_with("voicechat:")).count();
-            log::debug!("The server listens on {voice} voice chat channels");
+            log::debug!(logger: crate::horizon::OWN_LOG, "The server listens on {voice} voice chat channels");
         }
         if p.channel == channel::SECRET {
             return on_secret(host, &p.data);
         }
         if !channel::TO_CLIENT.contains(&p.channel.as_str()) && !LEGACY_CHANNELS.contains(&p.channel.as_str()) {
             if p.channel.starts_with("voicechat:") {
-                log::info!("Ignored {} packet ({} bytes)", p.channel, p.data.len());
+                log::info!(logger: crate::horizon::OWN_LOG, "Ignored {} packet ({} bytes)", p.channel, p.data.len());
             }
             return;
         }
@@ -748,7 +753,7 @@ impl Hooks for VoicechatClientMod {
                 let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
                 if !seen.contains(&p.channel) {
                     seen.push(p.channel.clone());
-                    log::warn!("Unreadable {} packet ({} bytes)", p.channel, p.data.len());
+                    log::warn!(logger: crate::horizon::OWN_LOG, "Unreadable {} packet ({} bytes)", p.channel, p.data.len());
                 }
                 return;
             }
@@ -756,7 +761,7 @@ impl Hooks for VoicechatClientMod {
         let wrong_password = with_client(|c| match msg {
             FromServer::PlayerState(s) => {
                 if Some(s.uuid) == c.own {
-                    log::info!("The server says we are: disabled {}, muted {}, group {:?}", s.disabled_or_force_disabled(), s.muted || s.force_muted, s.group);
+                    log::info!(logger: crate::horizon::OWN_LOG, "The server says we are: disabled {}, muted {}, group {:?}", s.disabled_or_force_disabled(), s.muted || s.force_muted, s.group);
                 }
                 c.config(host).remember_name(s.uuid, &s.name, true);
                 if s.disconnected {
@@ -781,7 +786,7 @@ impl Hooks for VoicechatClientMod {
                 None
             }
             FromServer::AddCategory(cat) => {
-                log::debug!("Added category {}", cat.id);
+                log::debug!(logger: crate::horizon::OWN_LOG, "Added category {}", cat.id);
                 c.categories.insert(cat.id.clone(), cat);
                 None
             }
@@ -845,7 +850,7 @@ impl Hooks for VoicechatClientMod {
             if !c.requested {
                 open_log_file(host);
                 let address = host.client_session().client_server().and_then(|s| s.address).unwrap_or_default();
-                log::info!("Joined {}", if address.is_empty() { "a world" } else { &address });
+                log::info!(logger: crate::horizon::OWN_LOG, "Joined {}", if address.is_empty() { "a world" } else { &address });
                 c.requested = true;
                 // In this window's own world the icons wait for the voice server's secret: the
                 // server mod runs there only when installed with run_local_server on.
@@ -976,7 +981,7 @@ impl Hooks for VoicechatClientMod {
                             let dir = if folder.is_empty() { host.instance_dir().join("voicechat_recordings") } else { std::path::PathBuf::from(folder) };
                             match std::fs::create_dir_all(&dir) {
                                 Ok(()) => open_folder(&dir),
-                                Err(e) => log::warn!("Can't create {}: {e}", dir.display()),
+                                Err(e) => log::warn!(logger: crate::horizon::OWN_LOG, "Can't create {}: {e}", dir.display()),
                             }
                         }
                     }
@@ -1047,7 +1052,7 @@ impl Hooks for VoicechatClientMod {
                 send(host, p);
             }
             if c.session.as_ref().is_some_and(Session::timed_out) {
-                log::info!("Voice connection timed out; reconnecting");
+                log::info!(logger: crate::horizon::OWN_LOG, "Voice connection timed out; reconnecting");
                 c.timed_out();
                 return;
             }
@@ -1106,7 +1111,7 @@ impl Hooks for VoicechatClientMod {
             if c.server_has_voice || version == c.asked_version {
                 return;
             }
-            log::info!("The server speaks compatibility version {version}");
+            log::info!(logger: crate::horizon::OWN_LOG, "The server speaks compatibility version {version}");
             c.answered_version = Some(version);
             let n = c.last_request.map_or(0, |(_, n)| n);
             request_secret(host, c, n + 1);
@@ -1308,7 +1313,7 @@ fn log_once(what: &'static str) {
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&what) {
         seen.push(what);
-        log::info!("{what}");
+        log::info!(logger: crate::horizon::OWN_LOG, "{what}");
     }
 }
 

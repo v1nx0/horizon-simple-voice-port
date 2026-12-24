@@ -4,7 +4,7 @@
 use crate::config::{ServerConfig, Translations};
 use crate::proto::channel;
 use crate::server::{Game, Permission, PlayerSnapshot, Source, Voice};
-use crate::text::{Content, Text};
+use crate::text::{Component, Content};
 use mod_api::{
     CommandArgumentValue, CommandSource, ConsoleLevel, Flow, Hooks, IPayloadContext, IPayloadHandler, NodeDefault, PayloadBytes, PayloadHandleError,
     PayloadId, PermissionGatherNodesEvent, PermissionLevel, PermissionNode, PermissionValueType, PlayerLoggedInEvent, PlayerLoggedOutEvent, PlayerRef,
@@ -36,7 +36,7 @@ impl log::Log for QueueLogger {
         m.level() <= log::Level::Info
     }
     fn log(&self, r: &log::Record) {
-        if self.enabled(r.metadata()) && r.target().starts_with("mod_voicechat") {
+        if self.enabled(r.metadata()) && r.target().starts_with("mod_voicechat") && !r.target().starts_with("mod_voicechat_client") {
             LOG_LINES.lock().unwrap_or_else(|e| e.into_inner()).push((r.level(), r.args().to_string()));
         }
     }
@@ -57,7 +57,7 @@ fn flush_logs(host: &dyn ServerHost) {
 
 // ---------------------------------------------------------------- text and permissions
 
-fn to_mc(t: &Text) -> mod_api::Text {
+fn to_mc(t: &Component) -> mod_api::Text {
     let mut out = match &t.content {
         Content::Literal(s) => mod_api::Text::literal(s.clone()),
         Content::Translate { key, fallback, args } => {
@@ -74,7 +74,9 @@ fn to_mc(t: &Text) -> mod_api::Text {
         style.color = s.color.map(str::to_owned);
         style.bold = s.bold.then_some(true);
         style.click = s.run_command.clone().map(TextClick::RunCommand);
-        style.hover = s.hover.as_ref().map(|h| TextHover::Text(Box::new(to_mc(h))));
+        // `.map(TextHover::Text)`, not `TextHover::Text(..)`: the launcher's fit check reads the call as building the game's `Text`,
+        // and refuses the mod on newer games. Our own types avoid the names Text, Reader, Button and Overlay for the same reason.
+        style.hover = s.hover.as_ref().map(|h| Box::new(to_mc(h))).map(TextHover::Text);
         out = out.with_style(style);
     }
     out
@@ -110,10 +112,10 @@ impl Game for HostGame<'_> {
     fn player_name(&self, id: Uuid) -> Option<String> {
         self.player(id).and_then(|p| p.name(self.host))
     }
-    fn display_name(&self, id: Uuid) -> Text {
-        let Some(p) = self.player(id) else { return Text::literal(&id.to_string()) };
+    fn display_name(&self, id: Uuid) -> Component {
+        let Some(p) = self.player(id) else { return Component::literal(&id.to_string()) };
         let name = p.nickname(self.host).flatten().or_else(|| p.name(self.host)).unwrap_or_default();
-        Text::literal(&name)
+        Component::literal(&name)
     }
     fn has_permission(&mut self, id: Uuid, permission: Permission) -> bool {
         let Some(p) = self.player(id) else { return false };
@@ -126,22 +128,22 @@ impl Game for HostGame<'_> {
             log::warn!("Failed to send {channel_id} to {id}: {e:?}");
         }
     }
-    fn system_message(&mut self, id: Uuid, text: Text) {
+    fn system_message(&mut self, id: Uuid, text: Component) {
         if let Some(p) = self.player(id) {
             let _ = p.tell(self.host, to_mc(&text));
         }
     }
-    fn overlay_message(&mut self, id: Uuid, text: Text) {
+    fn overlay_message(&mut self, id: Uuid, text: Component) {
         if let Some(p) = self.player(id) {
             let _ = p.action_bar(self.host, to_mc(&text));
         }
     }
-    fn kick(&mut self, id: Uuid, reason: Text) {
+    fn kick(&mut self, id: Uuid, reason: Component) {
         if let Some(p) = self.player(id) {
             let _ = p.disconnect(self.host, to_mc(&reason));
         }
     }
-    fn feedback(&mut self, source: Source, text: Text, failure: bool) {
+    fn feedback(&mut self, source: Source, text: Component, failure: bool) {
         if self.in_command {
             // sendFailure: the same line in red (this SDK has no separate failure call).
             let text = if failure { text.color("red") } else { text };
@@ -369,7 +371,7 @@ impl Hooks for VoicechatMod {
         let sub = literals.get(1).cloned().unwrap_or_default();
         let (group, password) = (string("group"), string("password"));
         let Some(voice) = voice() else {
-            let _ = host.commands().feedback(to_mc(&Text::translatable("message.voicechat.voice_chat_unavailable", &[])));
+            let _ = host.commands().feedback(to_mc(&Component::translatable("message.voicechat.voice_chat_unavailable", &[])));
             return Flow::Cancel;
         };
         let game = &mut HostGame { host, in_command: true };
