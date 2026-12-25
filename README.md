@@ -50,6 +50,7 @@ A Rust port of [Simple Voice Chat](https://github.com/henkelmax/simple-voice-cha
 
 | Horizon version | Minecraft |
 |---|---|
+| Nightly *Dec 25* (`0342a42`) | 26.4.1 |
 | Stable *Week of Dec 21* and Nightly *Dec 24* (`ee172b7`) | 26.4.1 |
 | Nightly *Dec 20* (`c666da0`) | 26.3 |
 
